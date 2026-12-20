@@ -824,7 +824,7 @@ namespace
         Check(!binding.Resolve(closed, eventA, endpoint),
             L"DS-004/W-039: 事件中关闭所选profile必须拒绝且不能转移到其他配置");
         auto deleted = config;
-        std::erase_if(deleted.collaborationProfiles, [&](auto const& profile) { return EqualId(profile.id, profileAId); });
+        std::erase_if(deleted.collaborationProfiles, [&](auto const& profile) { return profile.id == profileAId; });
         Check(!binding.Resolve(deleted, eventA, endpoint),
             L"DS-004/W-039: 事件中删除所选profile必须拒绝且不能转移到其他配置");
         auto rebound = config;
