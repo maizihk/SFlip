@@ -7,7 +7,7 @@
 - 最小修复：新增仅供删除映射刷新使用的 `refreshDisplayMappingsPreservingUSBState`。它始终采用最新显示器映射，并且只有 USB enabled、learning、safeState 三个执行门均未变化时才保留 presence/唤醒窗口；删除导致启用状态变化时仍重置。协同唤醒开关或配置有效性不是 USB presence 触发条件，不因此丢弃基线。普通 reload、触发设备变更、禁用/启用、学习和安全状态仍走既有完整 `updateConfiguration`，没有全局取消重置。
 - 异步审查：删除确认 sheet 返回后会重新校验删除资格；原子保存成功才同步调用 `onDisplayDeleted`，失败先进入配置安全状态且不执行删除回调。设置保存、sheet completion、删除回调与 USBMonitor presence 回调均串行落到主线程；任一先到事件使用当时一致配置，删除回调完成后事件使用已移除显示器的最新映射。触发设备学习/更换会 stop/start monitor 并走完整重置，重新检测不经过删除专用入口。
 - 测试新增：已接入时删除离线显示器后拔出只按最新剩余映射切换一次；已离开时删除后接入只唤醒一次；删除本身零硬件副作用；重复通知幂等；被删显示器不进入请求；执行门变化和完整配置转换重新建基线；仅协同有效性变化保留 USB 基线；网络唤醒与 USB 接入继续在 2 秒内合并。测试只使用模拟时钟和 action sink。
-- 验证边界：编辑前静态验收探针因缺少删除专用刷新按预期失败，修改后源码/测试合同探针通过，`git diff --check` 通过。公共合同验证器因本机缺少 `jsonschema` 未运行，`build-app.sh` 因没有 `/usr/bin/xcodebuild` 按预期无法执行；当前 Linux 环境也没有 Swift/Xcode，故 XCTest 与 codesign 待 macOS runner。未执行真实 USB、DDC、网络、唤醒或系统修改，GUI/实机项目保持待验。
+- 验证边界：编辑前静态验收探针因缺少删除专用刷新按预期失败，修改后源码/测试合同探针通过，`git diff --check` 通过。主控在 Linux 临时目录补齐依赖后，协议和 USB 合同验证均通过。独立只读审核未发现阻断项。[PR #114 的 macOS CI](https://github.com/maizihk/SFlip/actions/runs/50580167692) 在 `895bd00` 上通过 322 项 XCTest、Debug 构建、`build-app.sh`、严格 codesign 和产物验证。未执行真实 USB、DDC、网络、唤醒或系统修改，GUI/实机项目保持待验。
 
 ## DS-055 双端统一发布 2.4.1（2026-09-17）
 
