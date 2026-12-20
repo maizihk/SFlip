@@ -832,6 +832,23 @@ namespace
         Check(!binding.Resolve(rebound, eventA, endpoint),
             L"DS-004/W-039: 事件中重绑所选profile必须拒绝且不能转移到其他配置");
 
+        auto capturedRoute = *config.FindCollaborationProfile(profileAId);
+        auto routeConflict = config;
+        routeConflict.FindCollaborationProfile(profileB.id)->coordinationEnabled = true;
+        auto conflictDecision = binding.DecideRequestSwitch(routeConflict, eventA, endpoint);
+        Check(binding.ShouldCancelBeforePublishing(routeConflict) &&
+            !conflictDecision.switchSelectedProfile &&
+            !binding.Resolve(routeConflict, eventA, endpoint) &&
+            routeConflict.CanContinueProfileSend(capturedRoute, endpoint),
+            L"DS-004/W-039 P2: 另一profile缓存更新造成冲突时必须在发布前取消，终结仅使用未变化的原绑定路由");
+        auto changedCredential = config;
+        changedCredential.FindCollaborationProfile(profileAId)->pairingCode = L"TEST-CODE-0002";
+        Check(!closed.CanContinueProfileSend(capturedRoute, endpoint) &&
+            !deleted.CanContinueProfileSend(capturedRoute, endpoint) &&
+            !rebound.CanContinueProfileSend(capturedRoute, endpoint) &&
+            !changedCredential.CanContinueProfileSend(capturedRoute, endpoint),
+            L"DS-004/W-039 P2: 关闭、删除、重绑或凭据变化后不得发送终结报文");
+
         auto runSwitch = [&](bool readyConfirmation)
         {
             ManualSwitchProfileBinding selected;
@@ -853,8 +870,10 @@ namespace
             }
             auto request = std::find_if(switchActions.begin(), switchActions.end(), [](auto const& action)
                 { return action.kind == V2Action::Kind::RequestSwitch; });
-            auto selectedProfile = request == switchActions.end() ? nullptr :
-                selected.Resolve(config, request->eventId, request->endpointId);
+            auto decision = request == switchActions.end() ? ManualSwitchRequestDecision{} :
+                selected.DecideRequestSwitch(config, request->eventId, request->endpointId);
+            auto selectedProfile = decision.switchSelectedProfile ?
+                config.FindCollaborationProfile(decision.profileId) : nullptr;
             auto ddcCalls = selectedProfile ? 1 : 0;
             auto completion = request == switchActions.end() ? std::vector<V2Action>{} :
                 machine.OnSwitchCompleted(700, request->eventId, true);
@@ -879,10 +898,10 @@ namespace
             {}, {}, { { endpoint, 2, true } } });
         failedMachine.OnManualSelect(0, endpoint, failedEvent);
         auto failedRequest = failedMachine.OnTargetReady(100, endpoint, failedEvent, true, true);
-        auto failedResolution = binding.Resolve(closed, failedEvent, endpoint);
+        auto failedDecision = binding.DecideRequestSwitch(closed, failedEvent, endpoint);
         auto failedCompletion = failedMachine.OnSwitchCompleted(101, failedEvent, false);
         auto failedSnapshot = failedMachine.Snapshot();
-        Check(failedRequest.size() == 1 && !failedResolution &&
+        Check(failedRequest.size() == 1 && !failedDecision.switchSelectedProfile &&
             std::count_if(failedCompletion.begin(), failedCompletion.end(), [](auto const& action)
                 { return action.kind == V2Action::Kind::SendMessage && action.type == L"committed"; }) == 1 &&
             failedSnapshot.state == V2CoordinatorState::Completed && failedSnapshot.activeEventId.empty(),
