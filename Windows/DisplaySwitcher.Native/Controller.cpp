@@ -1090,15 +1090,15 @@ namespace DisplaySwitcher::Native
             { return EqualId(candidate.id, profile.id); })) return;
         auto eventId = NewEventId();
         if (!v2HealthProbes_[profile.id].BeginIfNeeded(eventId, NowMilliseconds(), 10000)) return;
-        auto configurationGeneration = configurationGeneration_.load();
-        auto sideEffectGeneration = sideEffectGeneration_.load();
+        StatusProbeErrorGeneration generation{ configurationGeneration_.load(), sideEffectGeneration_.load(),
+            profileDetectionGeneration_.load() };
+        auto probeSequence = statusProbeErrorOrder_.BeginProbe();
         std::weak_ptr<Controller> weak = shared_from_this();
-        std::thread([weak, config = std::move(config), profile, eventId = std::move(eventId),
-            configurationGeneration, sideEffectGeneration]
+        std::thread([weak, config = std::move(config), profile, eventId = std::move(eventId), generation, probeSequence]
         {
             auto self = weak.lock();
-            if (!self || self->disposed_ || !self->AllowsSideEffects(sideEffectGeneration) ||
-                self->configurationGeneration_.load() != configurationGeneration) return;
+            if (!self || self->disposed_ || !self->AllowsSideEffects(generation.sideEffects) ||
+                self->configurationGeneration_.load() != generation.configuration) return;
             try
             {
                 auto message = CreateStatusProbe(config.localEndpointId, eventId,
@@ -1106,12 +1106,29 @@ namespace DisplaySwitcher::Native
                     [self](std::wstring const& pairingCode, std::wstring const& endpointId)
                     { return self->v2KeyCache_.Get(pairingCode, endpointId); });
                 self->peer_->SendRaw(SerializeV2Message(message), profile.peerHost, profile.peerPort, false,
-                    [weak, configurationGeneration, sideEffectGeneration]
+                    [weak, generation]
                     {
                         auto current = weak.lock();
                         return current && !current->disposed_ &&
-                            current->configurationGeneration_.load() == configurationGeneration &&
-                            current->AllowsSideEffects(sideEffectGeneration);
+                            current->configurationGeneration_.load() == generation.configuration &&
+                            current->AllowsSideEffects(generation.sideEffects);
+                    }, {}, [weak, generation, probeSequence, profileId = profile.id, eventId](std::wstring const& error)
+                    {
+                        // DNS can fail before SendRaw reaches stillValid. Check UI state only at delivery.
+                        if (auto current = weak.lock()) current->Enqueue([weak, generation, probeSequence, profileId, eventId, error]
+                        {
+                            auto value = weak.lock();
+                            if (!value) return;
+                            auto pending = value->v2HealthProbes_.find(profileId);
+                            if (pending == value->v2HealthProbes_.end()) return;
+                            StatusProbeErrorGeneration currentGeneration{ value->configurationGeneration_.load(),
+                                value->sideEffectGeneration_.load(), value->profileDetectionGeneration_.load() };
+                            if (!pending->second.TryConsumeSendError(eventId, NowMilliseconds(), generation,
+                                currentGeneration, value->disposed_.load(), value->profileDetectionActive_.load(),
+                                value->sideEffectGate_.AllowsSideEffects(), value->statusProbeErrorOrder_, probeSequence)) return;
+                            value->SetStatus(UiMessage::Verbatim(error));
+                            value->PublishPeerConnectionStatus(UiMessage(L"连接错误：{error}", {{L"error", error}}), false);
+                        });
                     });
             }
             catch (...) {}
@@ -1493,6 +1510,7 @@ namespace DisplaySwitcher::Native
             profileDetection_->session.Cancel();
             CompleteProfileDetection({ ProfileDetectionOutcome::NoResponse });
         }
+        auto generation = ++profileDetectionGeneration_;
         if (!IsPeerListening(workingConfig.listenPort))
         {
             if (completed) completed({ ProfileDetectionOutcome::NetworkNotReady });
@@ -1506,7 +1524,7 @@ namespace DisplaySwitcher::Native
         pending.workingConfig = workingConfig;
         if (profile) pending.profile = *profile;
         pending.completed = std::move(completed);
-        pending.generation = ++profileDetectionGeneration_;
+        pending.generation = generation;
         profileDetection_ = std::move(pending);
         v2KeyCache_.Clear();
         profileDetectionReplayCache_.Clear();
@@ -1738,6 +1756,10 @@ namespace DisplaySwitcher::Native
             {
                 if (auto self = weak.lock()) self->CheckNetworkAccess(config, std::move(completed));
             },
+            [weak]
+            {
+                if (auto self = weak.lock()) self->statusProbeErrorOrder_.ConnectionStatusChanged();
+            },
             [weak](AppConfig const& config, std::wstring const& profileId,
                 std::function<void(ProfileDetectionResult const&)> completed)
             {
@@ -1809,6 +1831,12 @@ namespace DisplaySwitcher::Native
             });
             return;
         }
+        statusProbeErrorOrder_.ConnectionStatusChanged();
+        PublishPeerConnectionStatus(text, connected);
+    }
+
+    void Controller::PublishPeerConnectionStatus(UiMessage const& text, bool connected)
+    {
         {
             std::scoped_lock lock(stateMutex_);
             peerConnectionStatus_ = text;
