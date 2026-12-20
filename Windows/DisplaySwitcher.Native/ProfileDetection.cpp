@@ -73,6 +73,17 @@ namespace DisplaySwitcher::Native
         return true;
     }
 
+    bool PendingStatusProbe::TryConsumeSendError(std::wstring const& eventId, int64_t nowMilliseconds,
+        StatusProbeErrorGeneration const& sent, StatusProbeErrorGeneration const& current,
+        bool disposed, bool detectionActive, bool sideEffectsAllowed,
+        StatusProbeErrorOrder& order, uint64_t probeSequence)
+    {
+        if (disposed || detectionActive || !sideEffectsAllowed || sent != current ||
+            !Matches(eventId, nowMilliseconds)) return false;
+        // Claim presentation once without consuming the response window or changing cadence.
+        return order.TryPresentError(probeSequence);
+    }
+
     bool PendingStatusProbe::Expired(int64_t nowMilliseconds) const noexcept
     {
         return !eventId_.empty() && nowMilliseconds > expiresAtMilliseconds_;

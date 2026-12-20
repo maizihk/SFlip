@@ -78,6 +78,7 @@ namespace DisplaySwitcher::Native
         void OnDisplayTopologyChanged();
         void SetStatus(UiMessage const& text);
         void SetPeerConnectionStatus(UiMessage const& text, bool connected);
+        void PublishPeerConnectionStatus(UiMessage const& text, bool connected);
         void Enqueue(std::function<void()> action);
         static std::wstring NewEventId();
 
@@ -121,6 +122,7 @@ namespace DisplaySwitcher::Native
         std::mutex stateMutex_;
         UiMessage peerConnectionStatus_{ L"协同未启用" };
         bool peerConnected_{};
+        StatusProbeErrorOrder statusProbeErrorOrder_;
         std::atomic<bool> disposed_{};
         mutable std::mutex peerLifecycleMutex_;
         RuntimeSafetyGate sideEffectGate_;

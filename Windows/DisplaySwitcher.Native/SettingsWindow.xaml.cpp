@@ -330,6 +330,7 @@ namespace winrt::DisplaySwitcher::Native::implementation
         std::function<bool(std::vector<::DisplaySwitcher::Native::DisplayConfig> const&)> commitDdcCache,
         std::function<void(::DisplaySwitcher::Native::AppConfig const&,
             std::function<void(bool, std::wstring const&)>)> checkNetworkAccess,
+        std::function<void()> onConnectionFeedback,
         std::function<void(::DisplaySwitcher::Native::AppConfig const&, std::wstring const&,
             std::function<void(::DisplaySwitcher::Native::ProfileDetectionResult const&)>)> detectProfile,
         std::function<void()> cancelProfileDetection,
@@ -346,6 +347,7 @@ namespace winrt::DisplaySwitcher::Native::implementation
         readDdc_ = std::move(readDdc);
         writeDdc_ = std::move(writeDdc); commitDdcCache_ = std::move(commitDdcCache);
         checkNetworkAccess_ = std::move(checkNetworkAccess);
+        onConnectionFeedback_ = std::move(onConnectionFeedback);
         detectProfile_ = std::move(detectProfile); cancelProfileDetection_ = std::move(cancelProfileDetection);
         beginUsbLearning_ = std::move(beginUsbLearning); endUsbLearning_ = std::move(endUsbLearning);
         diagnosticSnapshotProvider_ = std::make_unique<::DisplaySwitcher::Native::CallbackDiagnosticSnapshotProvider>(
@@ -589,7 +591,8 @@ namespace winrt::DisplaySwitcher::Native::implementation
                 {
                     self->SetOperationFeedback(ready ? L"" : message,
                         ::DisplaySwitcher::Native::NetworkAccessFeedbackSeverity(ready));
-                    if (!ready) self->SetConnectionStatus(::DisplaySwitcher::Native::UiMessage(L"网络权限未就绪"), false);
+                    ::DisplaySwitcher::Native::PublishNetworkAccessFailure(ready, self->onConnectionFeedback_,
+                        [&](auto const& status) { self->SetConnectionStatus(status, false); });
                 }
             });
         });
@@ -1789,13 +1792,7 @@ namespace winrt::DisplaySwitcher::Native::implementation
         if (!detectingProfileId_.empty()) return;
         CaptureDisplayEditors(); CaptureProfileEditors();
         auto config = original_; config.displays = workingDisplays_; config.collaborationProfiles = workingProfiles_;
-        auto result = config.InspectProfile(id);
-        if (config.displayConfigurationSafeMode) result.problems.push_back(::DisplaySwitcher::Native::UiText(L"配置处于安全状态，需成功保存后解除"));
-        auto profile = config.FindCollaborationProfile(id);
-        if (profile && profile->peerProtocolVersion && *profile->peerProtocolVersion != 2)
-            result.problems.push_back(::DisplaySwitcher::Native::UiText(L"协议版本无效"));
-        if (!::DisplaySwitcher::Native::IsValidDisplayId(config.localEndpointId) || config.listenPort < 1 || config.listenPort > 65535)
-            result.problems.push_back(::DisplaySwitcher::Native::UiText(L"本机连接设置无效"));
+        auto result = ::DisplaySwitcher::Native::InspectProfileDetectionAttempt(config, id, onConnectionFeedback_);
         if (!result.problems.empty() || !detectProfile_)
         {
             SetConnectionStatus(::DisplaySwitcher::Native::UiMessage(L"本机配置不完整"), false);

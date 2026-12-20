@@ -26,6 +26,7 @@ namespace winrt::DisplaySwitcher::Native::implementation
             std::function<bool(std::vector<::DisplaySwitcher::Native::DisplayConfig> const&)> commitDdcCache,
             std::function<void(::DisplaySwitcher::Native::AppConfig const&,
                 std::function<void(bool, std::wstring const&)>)> checkNetworkAccess,
+            std::function<void()> onConnectionFeedback,
             std::function<void(::DisplaySwitcher::Native::AppConfig const&, std::wstring const&,
                 std::function<void(::DisplaySwitcher::Native::ProfileDetectionResult const&)>)> detectProfile,
             std::function<void()> cancelProfileDetection,
@@ -117,6 +118,7 @@ namespace winrt::DisplaySwitcher::Native::implementation
         std::function<bool(std::vector<::DisplaySwitcher::Native::DisplayConfig> const&)> commitDdcCache_;
         std::function<void(::DisplaySwitcher::Native::AppConfig const&,
             std::function<void(bool, std::wstring const&)>)> checkNetworkAccess_;
+        std::function<void()> onConnectionFeedback_;
         std::function<void(::DisplaySwitcher::Native::AppConfig const&, std::wstring const&,
             std::function<void(::DisplaySwitcher::Native::ProfileDetectionResult const&)>)> detectProfile_;
         std::function<void()> cancelProfileDetection_;

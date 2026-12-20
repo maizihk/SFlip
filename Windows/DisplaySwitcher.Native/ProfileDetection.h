@@ -42,6 +42,33 @@ namespace DisplaySwitcher::Native
     bool ApplyProfileDetectionResult(CollaborationProfile& profile,
         ProfileDetectionResult const& result, bool endpointConfirmed);
 
+    struct StatusProbeErrorGeneration
+    {
+        uint64_t configuration{};
+        uint64_t sideEffects{};
+        uint64_t detection{};
+
+        bool operator==(StatusProbeErrorGeneration const&) const = default;
+    };
+
+    // UI-thread ordering shared by periodic probes and authoritative connection feedback.
+    class StatusProbeErrorOrder final
+    {
+    public:
+        uint64_t BeginProbe() noexcept { return ++sequence_; }
+        void ConnectionStatusChanged() noexcept { latestPresentation_ = ++sequence_; }
+        bool TryPresentError(uint64_t probeSequence) noexcept
+        {
+            if (probeSequence <= latestPresentation_) return false;
+            latestPresentation_ = probeSequence;
+            return true;
+        }
+
+    private:
+        uint64_t sequence_{};
+        uint64_t latestPresentation_{};
+    };
+
     class PendingStatusProbe final
     {
     public:
@@ -49,6 +76,10 @@ namespace DisplaySwitcher::Native
         bool BeginIfNeeded(std::wstring eventId, int64_t nowMilliseconds, int64_t timeoutMilliseconds);
         bool Matches(std::wstring const& eventId, int64_t nowMilliseconds) const;
         bool MatchesAndConsume(std::wstring const& eventId, int64_t nowMilliseconds);
+        bool TryConsumeSendError(std::wstring const& eventId, int64_t nowMilliseconds,
+            StatusProbeErrorGeneration const& sent, StatusProbeErrorGeneration const& current,
+            bool disposed, bool detectionActive, bool sideEffectsAllowed,
+            StatusProbeErrorOrder& order, uint64_t probeSequence);
         bool Expired(int64_t nowMilliseconds) const noexcept;
         bool Active() const noexcept { return !eventId_.empty(); }
         void Clear() noexcept { eventId_.clear(); expiresAtMilliseconds_ = 0; }

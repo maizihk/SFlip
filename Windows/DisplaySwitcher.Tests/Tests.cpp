@@ -1502,6 +1502,121 @@ namespace
             { return action.kind == UsbSwitchAction::Kind::SendWakeDisplay; }),
             L"W-040: 保留联动意愿但协同关闭时运行时不得发送唤醒消息");
     }
+    void TestQueuedPeriodicProbeErrors()
+    {
+        PendingStatusProbe probe;
+        auto event = GenerateIdentifier();
+        auto replacement = GenerateIdentifier();
+        int64_t now = 1000;
+        StatusProbeErrorGeneration current{ 1, 2, 3 };
+        StatusProbeErrorOrder order;
+        bool disposed{}, detecting{}, sideEffectsAllowed{ true };
+        auto queueProfileError = [&](PendingStatusProbe& pending, std::wstring eventId)
+        {
+            // Freeze the send identity, but read the simulated UI state and clock at delivery.
+            return [&, sent = current, sequence = order.BeginProbe(), eventId = std::move(eventId)]
+            {
+                return pending.TryConsumeSendError(eventId, now, sent, current,
+                    disposed, detecting, sideEffectsAllowed, order, sequence);
+            };
+        };
+        auto queueError = [&](std::wstring const& eventId) { return queueProfileError(probe, eventId); };
+        Check(probe.BeginIfNeeded(event, now, 10000), L"周期探测建立待处理事件");
+        auto delayedError = queueError(event);
+        detecting = true;
+        Check(!delayedError(), L"已排队的周期发送错误不得覆盖正在进行的配置检测");
+        detecting = false;
+        ++current.detection;
+        Check(!delayedError(), L"检测已经结束也不能恢复旧错误的显示资格");
+
+        auto supersededError = queueError(event);
+        order.ConnectionStatusChanged();
+        Check(!supersededError(), L"较新的连接状态不得被旧周期发送错误覆盖");
+        auto reloadedError = queueError(event);
+        ++current.configuration;
+        Check(!reloadedError(), L"配置重载后拒绝旧周期发送错误");
+        auto pausedError = queueError(event);
+        ++current.sideEffects;
+        Check(!pausedError(), L"副作用代次切换后拒绝旧周期发送错误");
+
+        auto currentError = queueError(event);
+        disposed = true;
+        Check(!currentError(), L"退出后拒绝已排队的周期发送错误");
+        disposed = false;
+        sideEffectsAllowed = false;
+        Check(!currentError(), L"安全门关闭时拒绝周期发送错误");
+        sideEffectsAllowed = true;
+        now = 11000;
+        Check(currentError() && !currentError(), L"有效 DNS 或 sendto 错误在窗口边界只呈现一次");
+        Check(!probe.BeginIfNeeded(replacement, now, 10000) && probe.MatchesAndConsume(event, now),
+            L"报告发送错误不提前重试，也不消费待响应事件");
+
+        probe.Begin(event, 21000);
+        auto errorAfterResponse = queueError(event);
+        Check(probe.MatchesAndConsume(event, now) && !errorAfterResponse(),
+            L"响应先被消费后拒绝同一探测的排队错误");
+        probe.Begin(event, 21000);
+        auto expiredError = queueError(event);
+        now = 21001;
+        Check(!expiredError(), L"即使过期项尚未清理，也拒绝迟到错误");
+        Check(probe.BeginIfNeeded(replacement, now, 10000) && !expiredError() && queueError(replacement)(),
+            L"旧错误不能覆盖替换事件，新事件仍能报告有效错误");
+
+        PendingStatusProbe otherProfile;
+        auto config = ConfigWithDisplays(1);
+        auto otherProfileId = config.collaborationProfiles.front().id;
+        config.collaborationProfiles.front().peerHost.clear();
+        event = GenerateIdentifier();
+        probe.Begin(event, now + 10000);
+        auto errorBeforePreflight = queueError(event);
+        auto preflight = InspectProfileDetectionAttempt(config, otherProfileId,
+            [&] { order.ConnectionStatusChanged(); });
+        Check(!preflight.problems.empty() && !errorBeforePreflight() && probe.Matches(event, now),
+            L"设置页检测另一配置在本地预检早退时，仍拒绝先前周期探测的错误");
+
+        std::wstring connectionStatus;
+        auto onConnectionFeedback = [&] { order.ConnectionStatusChanged(); };
+        auto publish = [&](UiMessage const& status) { connectionStatus = status.source; };
+        event = GenerateIdentifier();
+        probe.Begin(event, now + 10000);
+        auto errorBeforePermissionFailure = queueError(event);
+        PublishNetworkAccessFailure(false, onConnectionFeedback, publish);
+        if (errorBeforePermissionFailure()) connectionStatus = L"发送失败";
+        Check(connectionStatus == L"网络权限未就绪" && probe.Matches(event, now),
+            L"网络权限失败提示发布后拒绝先前周期探测的错误，但继续等待探测响应");
+
+        event = GenerateIdentifier();
+        probe.Begin(event, now + 10000);
+        auto errorBeforePermissionSuccess = queueError(event);
+        connectionStatus = L"正在连接对端…";
+        PublishNetworkAccessFailure(true, onConnectionFeedback, publish);
+        Check(connectionStatus == L"正在连接对端…" && errorBeforePermissionSuccess(),
+            L"权限检查成功不发布连接提示，也不阻挡有效的周期探测错误");
+
+        auto beginPair = [&]
+        {
+            event = GenerateIdentifier();
+            replacement = GenerateIdentifier();
+            probe.Begin(event, now + 10000);
+            otherProfile.Begin(replacement, now + 10000);
+        };
+        beginPair();
+        auto older = queueError(event);
+        auto newer = queueProfileError(otherProfile, replacement);
+        Check(older() && newer(), L"同批多配置的有效错误可按发起顺序更新连接提示");
+
+        beginPair();
+        auto lateOlder = queueError(event);
+        auto earlyNewer = queueProfileError(otherProfile, replacement);
+        Check(earlyNewer() && !lateOlder(), L"较新的有效错误先显示后，旧错误不得反向覆盖");
+
+        beginPair();
+        auto stillValid = queueError(event);
+        auto consumedNewer = queueProfileError(otherProfile, replacement);
+        otherProfile.Clear();
+        Check(!consumedNewer() && stillValid(), L"无效的新错误不得屏蔽另一配置的有效错误");
+    }
+
     void TestConnectionAndSaveRecovery(std::filesystem::path const& root)
     {
         PendingStatusProbe probe;
@@ -4469,6 +4584,7 @@ int wmain()
         TestOfflineCollaborationEnablement(root);
         TestIndependentSettingsSave(root);
         TestConnectionAndSaveRecovery(root);
+        TestQueuedPeriodicProbeErrors();
         TestValidationAndNfc(root);
         TestInputSourceNullSafetyAndMigration(root);
         TestImmediateCommitSafety(root);

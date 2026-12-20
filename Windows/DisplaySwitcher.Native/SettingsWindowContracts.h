@@ -40,6 +40,21 @@ namespace DisplaySwitcher::Native
         Collaboration,
     };
 
+    inline ProfileInspectionResult InspectProfileDetectionAttempt(AppConfig const& config,
+        std::wstring const& id, std::function<void()> const& onConnectionFeedback)
+    {
+        // Even a rejection before network detection replaces earlier connection feedback.
+        if (onConnectionFeedback) onConnectionFeedback();
+        auto result = config.InspectProfile(id);
+        if (config.displayConfigurationSafeMode) result.problems.push_back(UiText(L"配置处于安全状态，需成功保存后解除"));
+        auto profile = config.FindCollaborationProfile(id);
+        if (profile && profile->peerProtocolVersion && *profile->peerProtocolVersion != 2)
+            result.problems.push_back(UiText(L"协议版本无效"));
+        if (!IsValidDisplayId(config.localEndpointId) || config.listenPort < 1 || config.listenPort > 65535)
+            result.problems.push_back(UiText(L"本机连接设置无效"));
+        return result;
+    }
+
     inline bool RequiresCompleteCollaborationLink(UsbSwitchConfig const& original,
         UsbSwitchConfig const& edited)
     {
@@ -211,6 +226,15 @@ namespace DisplaySwitcher::Native
     inline SettingsOperationFeedbackSeverity NetworkAccessFeedbackSeverity(bool ready)
     {
         return ready ? SettingsOperationFeedbackSeverity::Success : SettingsOperationFeedbackSeverity::Failure;
+    }
+
+    template<typename Publish>
+    void PublishNetworkAccessFailure(bool ready, std::function<void()> const& onConnectionFeedback,
+        Publish const& publish)
+    {
+        if (ready) return;
+        if (onConnectionFeedback) onConnectionFeedback();
+        publish(UiMessage(L"网络权限未就绪"));
     }
 
     inline SettingsOperationFeedbackSeverity UsbLearningFeedbackSeverity(UsbLearningCompletion completion)
