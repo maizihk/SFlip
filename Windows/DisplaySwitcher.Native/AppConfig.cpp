@@ -565,6 +565,39 @@ namespace
 
 namespace DisplaySwitcher::Native
 {
+    bool ManualSwitchProfileBinding::Bind(AppConfig const& config,
+        std::wstring const& profileId, std::wstring const& eventId)
+    {
+        Clear();
+        auto profile = config.FindCollaborationProfile(profileId);
+        if (eventId.empty() || !profile || !config.CanCoordinateWithProfile(profileId)) return false;
+        profileId_ = profile->id;
+        eventId_ = eventId;
+        endpointId_ = profile->peerEndpointId;
+        return true;
+    }
+
+    CollaborationProfile const* ManualSwitchProfileBinding::Resolve(AppConfig const& config,
+        std::wstring const& eventId, std::wstring const& endpointId) const
+    {
+        if (!MatchesEvent(eventId) || !EqualInsensitive(endpointId_, endpointId) ||
+            !config.CanCoordinateWithProfile(profileId_)) return nullptr;
+        auto profile = config.FindCollaborationProfile(profileId_);
+        return profile && EqualInsensitive(profile->peerEndpointId, endpointId_) ? profile : nullptr;
+    }
+
+    bool ManualSwitchProfileBinding::MatchesEvent(std::wstring const& eventId) const noexcept
+    {
+        return !eventId_.empty() && EqualInsensitive(eventId_, eventId);
+    }
+
+    void ManualSwitchProfileBinding::Clear() noexcept
+    {
+        profileId_.clear();
+        eventId_.clear();
+        endpointId_.clear();
+    }
+
     bool AppConfig::HasUsbDeviceConfiguration() const noexcept
     {
         return !displayConfigurationSafeMode && !usbSwitch.deviceLocalReference.empty() &&

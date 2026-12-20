@@ -764,6 +764,131 @@ namespace
             L"C-006/U-003: 多个配置可同时开启且不得暗中选择列表第一项");
     }
 
+    void TestManualSwitchProfileSelection()
+    {
+        auto config = ConfigWithDisplays(1);
+        auto endpoint = GenerateIdentifier();
+        auto& profileA = config.collaborationProfiles[0];
+        profileA.name = L"配置 A";
+        profileA.peerEndpointId = endpoint;
+        profileA.peerProtocolVersion = 2;
+        profileA.coordinationEnabled = false;
+        profileA.displayInputs[0].peerInput = 31;
+        auto profileAId = profileA.id;
+        auto profileB = profileA;
+        profileB.id = GenerateIdentifier();
+        profileB.name = L"配置 B";
+        profileB.coordinationEnabled = true;
+        profileB.displayInputs[0].peerInput = 41;
+        config.collaborationProfiles.push_back(profileB);
+
+        auto eventB = GenerateIdentifier();
+        ManualSwitchProfileBinding binding;
+        auto boundB = binding.Bind(config, profileB.id, eventB);
+        auto resolvedB = binding.Resolve(config, eventB, endpoint);
+        Check(boundB && resolvedB && resolvedB->id == profileB.id,
+            L"DS-004/W-039: 同endpoint A关闭B开启时必须稳定选择B而非列表第一项");
+        std::swap(config.collaborationProfiles[0], config.collaborationProfiles[1]);
+        resolvedB = binding.Resolve(config, eventB, endpoint);
+        Check(resolvedB && resolvedB->id == profileB.id,
+            L"DS-004/W-039: 配置重排后活动事件仍按稳定profile ID选择B");
+
+        config.FindCollaborationProfile(profileB.id)->coordinationEnabled = false;
+        config.FindCollaborationProfile(profileAId)->coordinationEnabled = true;
+        auto eventA = GenerateIdentifier();
+        auto boundA = binding.Bind(config, profileAId, eventA);
+        auto resolvedA = binding.Resolve(config, eventA, endpoint);
+        Check(boundA && resolvedA && resolvedA->id == profileAId,
+            L"DS-004/W-039: 同endpoint B关闭A开启时必须稳定选择A");
+        config.FindCollaborationProfile(profileB.id)->coordinationEnabled = true;
+        Check(!binding.Bind(config, profileAId, GenerateIdentifier()),
+            L"DS-004/W-039: 同endpoint两个配置同时开启必须冲突拒绝");
+        config.FindCollaborationProfile(profileB.id)->coordinationEnabled = false;
+        Check(!binding.Bind(config, GenerateIdentifier(), GenerateIdentifier()),
+            L"DS-004/W-039: 不存在的手动profile必须拒绝");
+        auto incomplete = config;
+        incomplete.FindCollaborationProfile(profileAId)->displayInputs.clear();
+        Check(!binding.Bind(incomplete, profileAId, GenerateIdentifier()),
+            L"DS-004/W-039: 不完整的手动profile必须拒绝");
+
+        Check(binding.Bind(config, profileAId, eventA),
+            L"DS-004/W-039: 有效profile应建立事件绑定");
+        auto modified = config;
+        modified.FindCollaborationProfile(profileAId)->displayInputs[0].peerInput = 51;
+        auto resolvedModified = binding.Resolve(modified, eventA, endpoint);
+        Check(resolvedModified && resolvedModified->id == profileAId &&
+            modified.PeerInputForDisplay(resolvedModified->id, modified.displays[0].id) == 51,
+            L"DS-004/W-039: 事件中修改仍只使用原profile ID及其当前映射，不串用同endpoint配置");
+        auto closed = config;
+        closed.FindCollaborationProfile(profileAId)->coordinationEnabled = false;
+        Check(!binding.Resolve(closed, eventA, endpoint),
+            L"DS-004/W-039: 事件中关闭所选profile必须拒绝且不能转移到其他配置");
+        auto deleted = config;
+        std::erase_if(deleted.collaborationProfiles, [&](auto const& profile) { return EqualId(profile.id, profileAId); });
+        Check(!binding.Resolve(deleted, eventA, endpoint),
+            L"DS-004/W-039: 事件中删除所选profile必须拒绝且不能转移到其他配置");
+        auto rebound = config;
+        rebound.FindCollaborationProfile(profileAId)->peerEndpointId = GenerateIdentifier();
+        Check(!binding.Resolve(rebound, eventA, endpoint),
+            L"DS-004/W-039: 事件中重绑所选profile必须拒绝且不能转移到其他配置");
+
+        auto runSwitch = [&](bool readyConfirmation)
+        {
+            ManualSwitchProfileBinding selected;
+            auto eventId = GenerateIdentifier();
+            Check(selected.Bind(config, profileAId, eventId),
+                L"DS-004/W-039: 状态机模拟必须绑定手动选择profile");
+            V2StateMachine machine({ config.localEndpointId, true, V2CoordinatorState::Idle,
+                {}, {}, { { endpoint, 2, true } } });
+            machine.OnManualSelect(0, endpoint, eventId);
+            std::vector<V2Action> switchActions;
+            if (readyConfirmation)
+            {
+                switchActions = machine.OnTargetReady(100, endpoint, eventId, true, true);
+            }
+            else
+            {
+                machine.Advance(150); machine.Advance(300); machine.Advance(450);
+                switchActions = machine.Advance(600);
+            }
+            auto request = std::find_if(switchActions.begin(), switchActions.end(), [](auto const& action)
+                { return action.kind == V2Action::Kind::RequestSwitch; });
+            auto selectedProfile = request == switchActions.end() ? nullptr :
+                selected.Resolve(config, request->eventId, request->endpointId);
+            auto ddcCalls = selectedProfile ? 1 : 0;
+            auto completion = request == switchActions.end() ? std::vector<V2Action>{} :
+                machine.OnSwitchCompleted(700, request->eventId, true);
+            auto committed = std::count_if(completion.begin(), completion.end(), [](auto const& action)
+                { return action.kind == V2Action::Kind::SendMessage && action.type == L"committed"; });
+            auto duplicateReady = machine.OnTargetReady(800, endpoint, eventId, true, true);
+            auto duplicateCompletion = machine.OnSwitchCompleted(800, eventId, true);
+            Check(ddcCalls == 1 && selectedProfile->id == profileAId && committed == 1 &&
+                duplicateReady.size() == 1 && duplicateReady[0].kind == V2Action::Kind::IgnoreMessage &&
+                duplicateCompletion.empty(),
+                readyConfirmation
+                    ? L"DS-004/W-039: target_ready只对手选profile执行一次DDC并只提交一次"
+                    : L"DS-004/W-039: 600ms降级只对手选profile执行一次DDC并只提交一次");
+        };
+        runSwitch(true);
+        runSwitch(false);
+
+        auto failedEvent = GenerateIdentifier();
+        Check(binding.Bind(config, profileAId, failedEvent),
+            L"DS-004/W-039: 失败清理模拟必须先绑定有效profile");
+        V2StateMachine failedMachine({ config.localEndpointId, true, V2CoordinatorState::Idle,
+            {}, {}, { { endpoint, 2, true } } });
+        failedMachine.OnManualSelect(0, endpoint, failedEvent);
+        auto failedRequest = failedMachine.OnTargetReady(100, endpoint, failedEvent, true, true);
+        auto failedResolution = binding.Resolve(closed, failedEvent, endpoint);
+        auto failedCompletion = failedMachine.OnSwitchCompleted(101, failedEvent, false);
+        auto failedSnapshot = failedMachine.Snapshot();
+        Check(failedRequest.size() == 1 && !failedResolution &&
+            std::count_if(failedCompletion.begin(), failedCompletion.end(), [](auto const& action)
+                { return action.kind == V2Action::Kind::SendMessage && action.type == L"committed"; }) == 1 &&
+            failedSnapshot.state == V2CoordinatorState::Completed && failedSnapshot.activeEventId.empty(),
+            L"DS-004/W-039: profile失效后零DDC并清理switching，失败完成也不得重复提交");
+    }
+
     void TestOfflineCollaborationEnablement(std::filesystem::path const& root)
     {
         auto config = ConfigWithDisplays(1);
@@ -3963,6 +4088,7 @@ int wmain()
         TestMonochromeTrayIconContracts();
         TestDetailedDiagnosticRecording(root);
         TestProfileManagementAndReorder(root);
+        TestManualSwitchProfileSelection();
         TestOfflineCollaborationEnablement(root);
         TestIndependentSettingsSave(root);
         TestConnectionAndSaveRecovery(root);
