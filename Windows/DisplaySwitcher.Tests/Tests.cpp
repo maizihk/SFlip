@@ -805,7 +805,7 @@ namespace
             auto consumeAuthenticated = [&](bool detecting)
             {
                 if (CanConsumeManualHandover(received, generation, detecting))
-                    lifetime.ObserveInboundHandover(machine.OnHandoverRequest(200, endpointA, eventA, true, L"manual"));
+                    lifetime.ObserveInboundHandover(machine.OnHandoverRequest(200, endpointA, eventA, true, L"manual"), endpointA);
             };
             Check(!CanConsumeManualHandover(received, generation, true), L"PR #115: 检测期间拒绝手动报文");
             lifetime.Pause(&machine, 50);
@@ -824,9 +824,9 @@ namespace
         {
             ManualSwitchLifetime lifetime;
             auto machine = makeMachine();
-            lifetime.ObserveInboundHandover(machine.OnHandoverRequest(0, endpointA, eventA, true, L"manual"));
+            lifetime.ObserveInboundHandover(machine.OnHandoverRequest(0, endpointA, eventA, true, L"manual"), endpointA);
             auto wakeA = lifetime.Token();
-            lifetime.ObserveInboundHandover(machine.OnHandoverRequest(10, endpointB, eventA, true, L"manual"));
+            lifetime.ObserveInboundHandover(machine.OnHandoverRequest(10, endpointB, eventA, true, L"manual"), endpointB);
             auto wakeB = lifetime.Token();
             Check(lifetime.CompleteWake(machine, wakeA, 20, eventA, true).empty(),
                 L"PR #115: 不同端点复用 ID 时，A 的迟到唤醒完成不能替 B 回复");
@@ -954,9 +954,9 @@ namespace
             auto changed = config;
             changed.FindCollaborationProfile(b.id)->peerEndpointId = GenerateIdentifier();
             Check(!lifetime.Binding().ShouldCancelBeforePublishing(changed), L"PR #115: 无关路由不撤销 A");
-            lifetime.ObserveInboundHandover(machine.OnHandoverRequest(101, endpointB, incomingId, false, L"manual"));
+            lifetime.ObserveInboundHandover(machine.OnHandoverRequest(101, endpointB, incomingId, false, L"manual"), endpointB);
             Check(!token.IsCanceled() && lifetime.SendGate().IsValid(send), L"PR #115: 拒绝的入站请求不撤销 A");
-            lifetime.ObserveInboundHandover(machine.OnHandoverRequest(102, endpointB, incomingId, true, L"manual"));
+            lifetime.ObserveInboundHandover(machine.OnHandoverRequest(102, endpointB, incomingId, true, L"manual"), endpointB);
             changed.FindCollaborationProfile(profileA)->peerEndpointId = GenerateIdentifier();
             auto routeWouldCancel = lifetime.Binding().ShouldCancelBeforePublishing(changed);
             machine.UpdatePeerRoutesAfterAuthenticatedCacheChange(endpointA, true, { { endpointB, 2, true } });
@@ -981,7 +981,10 @@ namespace
                 return machine.AcceptsManualSendError(request) && lifetime.SendGate().IsValid(oldSend);
             };
             Check(consumeError(), L"PR #115: 当前出站请求仍可发布发送错误");
-            lifetime.ObserveInboundHandover(machine.OnHandoverRequest(10, endpointA, eventA, true, L"manual"));
+            auto strayCommit = machine.OnCommitted(9, endpointA, eventA, true, true);
+            Check(strayCommit.size() == 1 && strayCommit.front().kind == V2Action::Kind::IgnoreMessage &&
+                machine.Snapshot().activeEventId == eventA, L"PR #115: 同端同 ID 的 committed 不能清除出站事件");
+            lifetime.ObserveInboundHandover(machine.OnHandoverRequest(10, endpointA, eventA, true, L"manual"), endpointA);
             auto lateReady = machine.OnTargetReady(20, endpointA, eventA, true, true);
             Check(lateReady.size() == 1 && lateReady.front().kind == V2Action::Kind::IgnoreMessage &&
                 !consumeError() && machine.Advance(600).empty(),
@@ -990,6 +993,11 @@ namespace
             auto inboundSend = lifetime.SendGate().Authorize(eventA, false);
             Check(ready.size() == 1 && machine.AcceptsManualSendError(ready.front()) &&
                 lifetime.SendGate().IsValid(inboundSend), L"PR #115: 入站事件仍可正常回复 target_ready");
+            auto committedMachine = machine;
+            auto inboundCommit = committedMachine.OnCommitted(602, endpointA, eventA, true, true);
+            Check(inboundCommit.size() == 1 && inboundCommit.front().kind == V2Action::Kind::ClearEvent &&
+                committedMachine.Snapshot().state == V2CoordinatorState::Completed,
+                L"PR #115: 合法入站 committed 仍可完成，先前被忽略的出站报文不占用去重键");
             lifetime.Pause(&machine, 602);
             Check(machine.Snapshot().activeEventId.empty() && !lifetime.SendGate().IsValid(inboundSend) &&
                 !ready.empty() && !machine.AcceptsManualSendError(ready.front()),
@@ -1066,8 +1074,17 @@ namespace
         lifetime.Begin(config, b.id, eventB);
         Check(done.size() == 2 && done.front().type == L"committed" && token.IsCanceled() &&
             lifetime.SendGate().IsValid(committed), L"PR #115: 合法完成仍提交一次，后续事件不撤销已授权终结报文");
+        lifetime.Begin(config, b.id, eventA);
+        auto otherEndpoint = lifetime.SendGate().Authorize(eventA, true);
+        lifetime.Begin(config, profileA, eventB);
+        auto otherEvent = lifetime.SendGate().Authorize(eventB, true);
+        lifetime.ObserveInboundHandover(machine.OnHandoverRequest(102, endpointA, eventA, true, L"manual"), endpointA);
+        auto delayedCommit = lifetime.SendGate().WithValidToken(committed, [] { return 1; });
+        Check(!delayedCommit && lifetime.SendGate().IsValid(otherEndpoint) && lifetime.SendGate().IsValid(otherEvent),
+            L"PR #115: 接管只撤销同端同 ID 尚未准入的终结报文");
         lifetime.Reset();
-        Check(!lifetime.SendGate().IsValid(committed), L"PR #115: 全量重载或退出撤销旧发送授权");
+        Check(!lifetime.SendGate().IsValid(otherEndpoint) && !lifetime.SendGate().IsValid(otherEvent),
+            L"PR #115: 全量重载或退出撤销旧发送授权");
     }
 
     void TestManualSwitchProfileSelection()
@@ -1156,7 +1173,7 @@ namespace
             L"DS-004/W-039 P2: 关闭、删除、重绑或凭据变化后不得发送终结报文");
 
         ManualSwitchSendGate sendGate;
-        sendGate.Begin(eventA);
+        sendGate.Begin(eventA, endpoint);
         auto handoverBeforeConflict = sendGate.Authorize(eventA, false);
         int handoverCalls{};
         auto handoverSentFirst = sendGate.WithValidToken(handoverBeforeConflict, [&]
@@ -1172,7 +1189,7 @@ namespace
             L"DS-004/W-039 P2: 旧handover先进入发送临界区时完成后才允许冲突终结发送");
         sendGate.Finish(cancelAfterHandover);
 
-        sendGate.Begin(eventA);
+        sendGate.Begin(eventA, endpoint);
         auto delayedHandover = sendGate.Authorize(eventA, false);
         auto cancelBeforeDnsCompletes = sendGate.Authorize(eventA, true);
         auto duplicateTerminal = sendGate.Authorize(eventA, true);

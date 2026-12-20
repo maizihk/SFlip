@@ -157,6 +157,8 @@ namespace DisplaySwitcher::Native
     std::vector<V2Action> V2StateMachine::OnCommitted(int64_t, std::wstring const& endpointId, std::wstring const& eventId, bool authenticated, bool)
     {
         if (!authenticated) return { { V2Action::Kind::IgnoreMessage, {}, eventId, endpointId, L"authentication_failed" } };
+        if (readyDirection_ == ReadyDirection::Outbound)
+            return { { V2Action::Kind::IgnoreMessage, {}, eventId, endpointId, L"no_pending_event" } };
         if (Seen(L"committed", endpointId, eventId)) return { { V2Action::Kind::IgnoreMessage, {}, eventId, {}, L"duplicate" } };
         if (!Equal(activeEventId_, eventId) || !Equal(lockedTargetEndpointId_, endpointId))
             return { { V2Action::Kind::IgnoreMessage, {}, eventId, endpointId, L"no_pending_event" } };

@@ -14,7 +14,7 @@ namespace DisplaySwitcher::Native
         void RevokeWrites() noexcept { cancellation_.Cancel(); }
         void Retire();
         void RetireUnless(std::wstring const& activeEventId);
-        void ObserveInboundHandover(std::vector<V2Action> const& actions);
+        void ObserveInboundHandover(std::vector<V2Action> const& actions, std::wstring const& sourceEndpointId);
         std::vector<V2Action> CompleteWake(V2StateMachine& machine, DdcCancellationToken const& token,
             int64_t nowMs, std::wstring const& eventId, bool success) const;
         std::vector<V2Action> CompleteSwitch(V2StateMachine& machine, DdcCancellationToken const& token,

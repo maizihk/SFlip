@@ -793,7 +793,7 @@ namespace DisplaySwitcher::Native
         else if (message.type == L"handover_request")
         {
             actions = v2StateMachine_->OnHandoverRequest(now, message.sourceEndpointId, message.eventId, true, message.intent.value_or(L"manual"));
-            manualSwitch_.ObserveInboundHandover(actions);
+            manualSwitch_.ObserveInboundHandover(actions, message.sourceEndpointId);
         }
         else if (message.type == L"target_ready") actions = v2StateMachine_->OnTargetReady(now, message.sourceEndpointId, message.eventId, true, message.wakeSucceeded.value_or(false));
         else if (message.type == L"committed") actions = v2StateMachine_->OnCommitted(now, message.sourceEndpointId, message.eventId, true, message.switchSucceeded.value_or(false));
@@ -1083,7 +1083,7 @@ namespace DisplaySwitcher::Native
     }
     void Controller::SendV2Probe(CollaborationProfile const& profile)
     {
-        if (disposed_ || !peer_ || !sideEffectGate_.AllowsSideEffects()) return;
+        if (disposed_ || profileDetectionActive_ || !peer_ || !sideEffectGate_.AllowsSideEffects()) return;
         auto config = Config();
         auto probeProfiles = config.EnabledStatusProbeProfiles();
         if (!std::any_of(probeProfiles.begin(), probeProfiles.end(), [&](auto const& candidate)
@@ -1523,6 +1523,7 @@ namespace DisplaySwitcher::Native
         // End the event here without dispatching more sends or hardware actions.
         manualSwitch_.Pause(v2StateMachine_.get(), NowMilliseconds());
         ++sideEffectGeneration_;
+        v2HealthProbes_.clear();
         WriteDiagnostic("profile_detection.started");
         StopPeerHealthCheck();
         ApplyProfileDetectionAction(std::move(action));

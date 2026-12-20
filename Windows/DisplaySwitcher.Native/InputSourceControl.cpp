@@ -14,7 +14,7 @@ namespace DisplaySwitcher::Native
         binding_ = std::move(next);
         token_ = cancellation_.Begin();
         sendEventId_ = eventId;
-        sendGate_.Begin(sendEventId_);
+        sendGate_.Begin(sendEventId_, binding_.EndpointId());
         return true;
     }
 
@@ -32,17 +32,19 @@ namespace DisplaySwitcher::Native
         if (!sendEventId_.empty() && sendEventId_ != activeEventId) Retire();
     }
 
-    void ManualSwitchLifetime::ObserveInboundHandover(std::vector<V2Action> const& actions)
+    void ManualSwitchLifetime::ObserveInboundHandover(std::vector<V2Action> const& actions,
+        std::wstring const& sourceEndpointId)
     {
         // An accepted inbound request takes ownership even if it reused the
         // outbound event ID. Rejected and duplicate requests do not.
         auto wake = std::find_if(actions.begin(), actions.end(), [](auto const& action)
             { return action.kind == V2Action::Kind::RequestWake; });
         if (wake == actions.end()) return;
-        Retire();
+        RevokeWrites();
+        sendGate_.Begin(wake->eventId, sourceEndpointId, true);
+        binding_.Clear();
         sendEventId_ = wake->eventId;
         token_ = cancellation_.Begin();
-        sendGate_.Begin(sendEventId_);
     }
 
     std::vector<V2Action> ManualSwitchLifetime::CompleteWake(V2StateMachine& machine,

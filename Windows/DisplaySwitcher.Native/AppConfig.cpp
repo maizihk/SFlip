@@ -565,12 +565,23 @@ namespace
 
 namespace DisplaySwitcher::Native
 {
-    void ManualSwitchSendGate::Begin(std::wstring const& eventId)
+    void ManualSwitchSendGate::Begin(std::wstring const& eventId, std::wstring const& endpointId, bool inbound)
     {
         std::scoped_lock lock(mutex_);
+        if (inbound)
+        {
+            // The peer reused the event ID. Drop only old terminal sends for
+            // that peer and event that have not entered the guarded send.
+            std::erase_if(terminalGenerations_, [&](auto const& entry)
+            {
+                return EqualInsensitive(entry.second.eventId, eventId) &&
+                    EqualInsensitive(entry.second.endpointId, endpointId);
+            });
+        }
         if (++nextGeneration_ == 0) ++nextGeneration_;
         regularGeneration_ = nextGeneration_;
         regularEventId_ = eventId;
+        regularEndpointId_ = endpointId;
     }
 
     ManualSwitchSendToken ManualSwitchSendGate::Authorize(
@@ -581,9 +592,10 @@ namespace DisplaySwitcher::Native
         if (!terminal) return { regularGeneration_, regularEventId_, false };
         if (++nextGeneration_ == 0) ++nextGeneration_;
         auto token = ManualSwitchSendToken{ nextGeneration_, regularEventId_, true };
-        terminalGenerations_.insert(token.generation);
+        terminalGenerations_.emplace(token.generation, TerminalRoute{ regularEventId_, regularEndpointId_ });
         regularGeneration_ = 0;
         regularEventId_.clear();
+        regularEndpointId_.clear();
         return token;
     }
 
@@ -621,6 +633,7 @@ namespace DisplaySwitcher::Native
         if (!EqualInsensitive(regularEventId_, eventId)) return;
         regularGeneration_ = 0;
         regularEventId_.clear();
+        regularEndpointId_.clear();
     }
 
     void ManualSwitchSendGate::Reset()
@@ -628,6 +641,7 @@ namespace DisplaySwitcher::Native
         std::scoped_lock lock(mutex_);
         regularGeneration_ = 0;
         regularEventId_.clear();
+        regularEndpointId_.clear();
         terminalGenerations_.clear();
     }
 

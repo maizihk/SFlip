@@ -1,6 +1,7 @@
 #include "Localization.h"
 #pragma once
 #include "DisplayModel.h"
+#include <map>
 
 namespace DisplaySwitcher::Native
 {
@@ -47,7 +48,7 @@ namespace DisplaySwitcher::Native
     class ManualSwitchSendGate final
     {
     public:
-        void Begin(std::wstring const& eventId);
+        void Begin(std::wstring const& eventId, std::wstring const& endpointId, bool inbound = false);
         ManualSwitchSendToken Authorize(std::wstring const& eventId, bool terminal);
         bool IsValid(ManualSwitchSendToken const& token) const;
         std::optional<int> WithValidToken(ManualSwitchSendToken const& token,
@@ -61,7 +62,13 @@ namespace DisplaySwitcher::Native
         uint64_t nextGeneration_{};
         uint64_t regularGeneration_{};
         std::wstring regularEventId_;
-        std::set<uint64_t> terminalGenerations_;
+        std::wstring regularEndpointId_;
+        struct TerminalRoute
+        {
+            std::wstring eventId;
+            std::wstring endpointId;
+        };
+        std::map<uint64_t, TerminalRoute> terminalGenerations_;
     };
 
     class ManualSwitchProfileBinding final
