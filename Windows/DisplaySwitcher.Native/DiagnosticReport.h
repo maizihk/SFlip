@@ -133,9 +133,9 @@ namespace DisplaySwitcher::Native
     class DisplayOperationTracker final
     {
     public:
-        void Reconcile(std::vector<DisplayConfig> const& displays);
+        void Reconcile(std::vector<DisplayConfig> const& displays, DdcCancellationToken const& cancellation = {});
         void Record(std::wstring const& displayId, std::wstring const& bindingId, uint64_t topologyGeneration,
-            DiagnosticOperationKind kind, DiagnosticOperationState state);
+            DiagnosticOperationKind kind, DiagnosticOperationState state, DdcCancellationToken const& cancellation = {});
         void RecordBatch(std::vector<DisplayConfig> const& displays, DdcControlBatchResult const& result,
             DiagnosticOperationKind kind);
         std::vector<DiagnosticDisplaySummary> Snapshot(std::vector<DisplayConfig> const& displays,

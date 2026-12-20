@@ -5,6 +5,72 @@
 
 namespace DisplaySwitcher::Native
 {
+    bool ManualSwitchLifetime::Begin(AppConfig const& config, std::wstring const& profileId,
+        std::wstring const& eventId)
+    {
+        ManualSwitchProfileBinding next;
+        if (!next.Bind(config, profileId, eventId)) return false;
+        Retire();
+        binding_ = std::move(next);
+        token_ = cancellation_.Begin();
+        sendEventId_ = eventId;
+        sendGate_.Begin(sendEventId_);
+        return true;
+    }
+
+    void ManualSwitchLifetime::Retire()
+    {
+        RevokeWrites();
+        if (!sendEventId_.empty()) sendGate_.CancelRegular(sendEventId_);
+        sendEventId_.clear();
+        binding_.Clear();
+    }
+
+    void ManualSwitchLifetime::RetireUnless(std::wstring const& activeEventId)
+    {
+        // The state machine stores the exact ID of the action that started it.
+        if (!sendEventId_.empty() && sendEventId_ != activeEventId) Retire();
+    }
+
+    void ManualSwitchLifetime::ObserveInboundHandover(std::vector<V2Action> const& actions)
+    {
+        // An accepted inbound request takes ownership even if it reused the
+        // outbound event ID. Rejected and duplicate requests do not.
+        auto wake = std::find_if(actions.begin(), actions.end(), [](auto const& action)
+            { return action.kind == V2Action::Kind::RequestWake; });
+        if (wake == actions.end()) return;
+        Retire();
+        sendEventId_ = wake->eventId;
+        token_ = cancellation_.Begin();
+        sendGate_.Begin(sendEventId_);
+    }
+
+    std::vector<V2Action> ManualSwitchLifetime::CompleteWake(V2StateMachine& machine,
+        DdcCancellationToken const& token, int64_t nowMs, std::wstring const& eventId, bool success) const
+    {
+        if (token.IsCanceled()) return {};
+        return machine.OnWakeCompleted(nowMs, eventId, success);
+    }
+
+    std::vector<V2Action> ManualSwitchLifetime::CompleteSwitch(V2StateMachine& machine,
+        DdcCancellationToken const& token, int64_t nowMs, std::wstring const& eventId, bool success) const
+    {
+        if (token.IsCanceled() || !binding_.MatchesEvent(eventId)) return {};
+        return machine.OnSwitchCompleted(nowMs, eventId, success);
+    }
+
+    void ManualSwitchLifetime::Pause(V2StateMachine* machine, int64_t nowMs)
+    {
+        Retire();
+        if (machine) machine->OnConfigurationChanged(nowMs);
+    }
+
+    void ManualSwitchLifetime::Reset()
+    {
+        Retire();
+        sendGate_.Reset();
+    }
+
     InputSourceActionPlan PrepareInputSourceActionPlan(AppConfig const& config,
         DdcEnumerationResult const& enumeration)
     {
@@ -34,6 +100,8 @@ namespace DisplaySwitcher::Native
     {
         if (!IsValidInputSourceValue(value))
             return { false, DdcErrorKind::InvalidValue, ::DisplaySwitcher::Native::UiText(L"缺少有效输入源映射") };
+        if (cancellation.IsCanceled())
+            return { false, DdcErrorKind::Canceled, ::DisplaySwitcher::Native::UiText(L"操作已取消") };
         auto result = transport.WriteInputSource(monitorId, value, cancellation);
         if (!result.success && !cancellation.IsCanceled()
             && (result.error == DdcErrorKind::WriteFailed || result.error == DdcErrorKind::MonitorUnavailable))

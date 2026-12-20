@@ -141,8 +141,14 @@ namespace DisplaySwitcher::Native
     }
 
     bool UdpPeer::SendRaw(std::string const& data, std::wstring const& host, int port, bool trace,
-        std::function<bool()> const& stillValid, GuardedSend const& guardedSend)
+        std::function<bool()> const& stillValid, GuardedSend const& guardedSend,
+        ErrorCallback const& sendError)
     {
+        auto report = [&](std::wstring const& error)
+        {
+            if (sendError) sendError(error);
+            else Report(error);
+        };
         if (host.empty()) return false;
         auto started = std::chrono::steady_clock::now();
         SOCKET socket;
@@ -164,7 +170,7 @@ namespace DisplaySwitcher::Native
         if (result != 0)
         {
             if (trace) WriteDiagnostic("udp.send resolve_ok=0 resolve_ms=" + std::to_string(resolvedMilliseconds));
-            Report(::DisplaySwitcher::Native::UiFormat(L"发送失败：无法解析主机 {host}", {{L"host", host}}));
+            report(::DisplaySwitcher::Native::UiFormat(L"发送失败：无法解析主机 {host}", {{L"host", host}}));
             return false;
         }
         if (stillValid && !stillValid())
@@ -187,7 +193,7 @@ namespace DisplaySwitcher::Native
             " total_ms=" + std::to_string(totalMilliseconds));
         if (*sent == SOCKET_ERROR)
         {
-            Report(::DisplaySwitcher::Native::UiFormat(L"发送失败：{error}", {{L"error", SocketError(WSAGetLastError())}}));
+            report(::DisplaySwitcher::Native::UiFormat(L"发送失败：{error}", {{L"error", SocketError(WSAGetLastError())}}));
             return false;
         }
         return true;

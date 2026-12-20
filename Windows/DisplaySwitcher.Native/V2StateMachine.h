@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <optional>
 #include <set>
 #include <string>
@@ -40,6 +41,14 @@ namespace DisplaySwitcher::Native
         bool value{};
     };
 
+    bool IsManualHandoverMessage(std::wstring const& type) noexcept;
+    bool CanConsumeManualHandover(uint64_t receivedGeneration, uint64_t currentGeneration,
+        bool detectionActive) noexcept;
+
+    // An endpoint shared by a remaining eligible route has not retired.
+    bool IsRetiredPeerRoute(std::wstring const& previousEndpointId, std::wstring const& newEndpointId,
+        std::vector<V2Target> const& currentTargets);
+
     struct V2StateSnapshot
     {
         V2CoordinatorState state{};
@@ -66,6 +75,7 @@ namespace DisplaySwitcher::Native
             std::wstring const& replacedEndpointId, bool coordinationEnabled,
             std::vector<V2Target> enabledTargets);
         std::vector<V2Action> Advance(int64_t nowMs, bool includeExactDue = true);
+        bool AcceptsManualSendError(V2Action const& action) const;
         V2StateSnapshot Snapshot() const { return { state_, activeEventId_, lockedTargetEndpointId_ }; }
 
     private:
@@ -88,6 +98,9 @@ namespace DisplaySwitcher::Native
         int requestCount_{};
         int nextRetryOrdinal_{};
         std::wstring incomingIntent_;
+        // Legacy initial snapshots have no direction; actual events always do.
+        enum class ReadyDirection { Unspecified, Outbound, Inbound };
+        ReadyDirection readyDirection_{ ReadyDirection::Unspecified };
         std::set<std::wstring> seenMessages_;
     };
 

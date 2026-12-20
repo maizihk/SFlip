@@ -24,6 +24,37 @@ namespace DisplaySwitcher::Native
     {
     }
 
+    bool IsManualHandoverMessage(std::wstring const& type) noexcept
+    {
+        return type == L"handover_request" || type == L"target_ready" ||
+            type == L"committed" || type == L"cancelled";
+    }
+
+    bool CanConsumeManualHandover(uint64_t receivedGeneration, uint64_t currentGeneration,
+        bool detectionActive) noexcept
+    {
+        return !detectionActive && receivedGeneration == currentGeneration;
+    }
+
+    bool IsRetiredPeerRoute(std::wstring const& previousEndpointId, std::wstring const& newEndpointId,
+        std::vector<V2Target> const& currentTargets)
+    {
+        return !previousEndpointId.empty() && !Equal(previousEndpointId, newEndpointId) &&
+            std::none_of(currentTargets.begin(), currentTargets.end(), [&](auto const& target)
+                { return Equal(target.endpointId, previousEndpointId); });
+    }
+
+    bool V2StateMachine::AcceptsManualSendError(V2Action const& action) const
+    {
+        if (activeEventId_.empty() || !Equal(activeEventId_, action.eventId) ||
+            !Equal(lockedTargetEndpointId_, action.endpointId)) return false;
+        // A terminal datagram is still allowed to send, but its error cannot
+        // replace the result of an event that has already ended locally.
+        return (action.type == L"handover_request" && state_ == V2CoordinatorState::AwaitingReady &&
+                readyDirection_ != ReadyDirection::Inbound) ||
+            (action.type == L"target_ready" && state_ == V2CoordinatorState::AwaitingCommit);
+    }
+
     V2Target const* V2StateMachine::FindTarget(std::wstring const& endpointId) const
     {
         auto found = std::find_if(enabledTargets_.begin(), enabledTargets_.end(), [&](auto const& target) { return Equal(target.endpointId, endpointId); });
@@ -50,6 +81,7 @@ namespace DisplaySwitcher::Native
     std::vector<V2Action> V2StateMachine::Clear(std::wstring const& reason, V2CoordinatorState finalState)
     {
         CancelTimers(); activeEventId_.clear(); lockedTargetEndpointId_.clear(); incomingIntent_.clear(); state_ = finalState;
+        readyDirection_ = ReadyDirection::Unspecified;
         return { { V2Action::Kind::ClearEvent, {}, {}, {}, reason } };
     }
 
@@ -65,6 +97,7 @@ namespace DisplaySwitcher::Native
         auto target = FindTarget(endpointId);
         if (!coordinationEnabled_ || !target || target->protocolVersion != 2) return {};
         CancelTimers(); activeEventId_ = eventId; lockedTargetEndpointId_ = endpointId; incomingIntent_ = intent;
+        readyDirection_ = ReadyDirection::Outbound;
         state_ = target->reachable ? V2CoordinatorState::AwaitingReady : V2CoordinatorState::Switching;
         requestCount_ = 1;
         if (target->reachable)
@@ -105,6 +138,7 @@ namespace DisplaySwitcher::Native
         if (intent != L"manual") return { { V2Action::Kind::IgnoreMessage, {}, eventId, endpointId, L"invalid_intent" } };
         CancelTimers();
         activeEventId_ = eventId; lockedTargetEndpointId_ = endpointId; incomingIntent_ = intent;
+        readyDirection_ = ReadyDirection::Inbound;
         state_ = V2CoordinatorState::AwaitingReady;
         return { { V2Action::Kind::RequestWake, {}, eventId } };
     }
@@ -112,7 +146,8 @@ namespace DisplaySwitcher::Native
     std::vector<V2Action> V2StateMachine::OnTargetReady(int64_t nowMs, std::wstring const& endpointId, std::wstring const& eventId, bool authenticated, bool)
     {
         if (!authenticated) return { { V2Action::Kind::IgnoreMessage, {}, eventId, endpointId, L"authentication_failed" } };
-        if (state_ != V2CoordinatorState::AwaitingReady || !Equal(activeEventId_, eventId) || !Equal(lockedTargetEndpointId_, endpointId))
+        if (state_ != V2CoordinatorState::AwaitingReady || readyDirection_ == ReadyDirection::Inbound ||
+            !Equal(activeEventId_, eventId) || !Equal(lockedTargetEndpointId_, endpointId))
             return { { V2Action::Kind::IgnoreMessage, {}, eventId, endpointId, L"no_pending_event" } };
         if (EventExpired(nowMs)) return Clear(L"peer_unavailable", V2CoordinatorState::Cancelled);
         CancelTimers(); state_ = V2CoordinatorState::Switching;
@@ -144,7 +179,8 @@ namespace DisplaySwitcher::Native
 
     std::vector<V2Action> V2StateMachine::OnWakeCompleted(int64_t, std::wstring const& eventId, bool success)
     {
-        if (!Equal(activeEventId_, eventId) || state_ != V2CoordinatorState::AwaitingReady) return {};
+        if (!Equal(activeEventId_, eventId) || state_ != V2CoordinatorState::AwaitingReady ||
+            readyDirection_ == ReadyDirection::Outbound) return {};
         state_ = V2CoordinatorState::AwaitingCommit;
         return { { V2Action::Kind::SendMessage, L"target_ready", activeEventId_, lockedTargetEndpointId_, {}, {}, success } };
     }
@@ -169,8 +205,10 @@ namespace DisplaySwitcher::Native
     {
         coordinationEnabled_ = coordinationEnabled;
         enabledTargets_ = std::move(enabledTargets);
-        if (replacedEndpointId.empty() || activeEventId_.empty() ||
-            !Equal(lockedTargetEndpointId_, replacedEndpointId)) return {};
+        if (activeEventId_.empty()) return {};
+        auto target = FindTarget(lockedTargetEndpointId_);
+        if (coordinationEnabled_ && target && target->protocolVersion == 2 &&
+            (replacedEndpointId.empty() || !Equal(lockedTargetEndpointId_, replacedEndpointId))) return {};
         return Clear(L"configuration_changed", V2CoordinatorState::Cancelled);
     }
 
@@ -178,7 +216,8 @@ namespace DisplaySwitcher::Native
     {
         auto dueAt = [&](int64_t value) { return nowMs > value || (includeExactDue && nowMs == value); };
         auto due = [&](std::optional<int64_t> value) { return value && dueAt(*value); };
-        if (state_ != V2CoordinatorState::AwaitingReady || activeEventId_.empty()) return {};
+        if (state_ != V2CoordinatorState::AwaitingReady || readyDirection_ == ReadyDirection::Inbound ||
+            activeEventId_.empty()) return {};
         if (EventExpired(nowMs)) return Clear(L"peer_unavailable", V2CoordinatorState::Cancelled);
         if (due(fallbackDueMs_))
         {

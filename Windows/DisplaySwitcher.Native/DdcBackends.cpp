@@ -661,6 +661,7 @@ namespace
             if (!IsValidNativeInputSourceValue(value))
                 return { false, DdcErrorKind::InvalidValue, ::DisplaySwitcher::Native::UiText(L"输入源值超出有效范围") };
             std::scoped_lock lock(nativeDdcMutex);
+            if (cancellation.IsCanceled()) return { false, DdcErrorKind::Canceled, ::DisplaySwitcher::Native::UiText(L"操作已取消") };
             auto& native = RefreshLocked(*session_, false);
             auto operationGeneration = TopologyGeneration();
             DdcErrorKind error{};
@@ -668,14 +669,17 @@ namespace
             auto monitor = ResolveLocked(native, monitorId, error, message);
             if (!monitor) return { false, error, std::move(message) };
             constexpr BYTE InputSourceVcpCode = 0x60;
+            auto handle = monitor->handles.Handles().front();
             SetLastError(ERROR_SUCCESS);
-            auto success = SetVCPFeature(monitor->handles.Handles().front(),
-                InputSourceVcpCode, static_cast<DWORD>(value)) != FALSE;
+            auto success = TryStartInputSourceWrite(cancellation, [&]
+            {
+                return SetVCPFeature(handle, InputSourceVcpCode, static_cast<DWORD>(value)) != FALSE;
+            });
             auto nativeError = GetLastError();
-            if (cancellation.IsCanceled()) return { false, DdcErrorKind::Canceled, ::DisplaySwitcher::Native::UiText(L"操作已取消") };
+            if (!success.has_value() || cancellation.IsCanceled()) return { false, DdcErrorKind::Canceled, ::DisplaySwitcher::Native::UiText(L"操作已取消") };
             if (operationGeneration != TopologyGeneration())
                 return { false, DdcErrorKind::TopologyChanged, ::DisplaySwitcher::Native::UiText(L"显示拓扑已变化，旧句柄结果已丢弃") };
-            if (!success)
+            if (!*success)
             {
                 InvalidateLocked(*session_);
                 return { false, DdcErrorKind::WriteFailed,

@@ -1,9 +1,48 @@
 #pragma once
 
 #include "DdcControl.h"
+#include "V2StateMachine.h"
 
 namespace DisplaySwitcher::Native
 {
+    // Binding transitions belong to the controller thread. Workers only keep a
+    // cancellation token or use the thread-safe send gate.
+    class ManualSwitchLifetime final
+    {
+    public:
+        bool Begin(AppConfig const& config, std::wstring const& profileId, std::wstring const& eventId);
+        void RevokeWrites() noexcept { cancellation_.Cancel(); }
+        void Retire();
+        void RetireUnless(std::wstring const& activeEventId);
+        void ObserveInboundHandover(std::vector<V2Action> const& actions);
+        std::vector<V2Action> CompleteWake(V2StateMachine& machine, DdcCancellationToken const& token,
+            int64_t nowMs, std::wstring const& eventId, bool success) const;
+        std::vector<V2Action> CompleteSwitch(V2StateMachine& machine, DdcCancellationToken const& token,
+            int64_t nowMs, std::wstring const& eventId, bool success) const;
+        void Pause(V2StateMachine* machine, int64_t nowMs);
+        void Reset();
+        ManualSwitchProfileBinding const& Binding() const noexcept { return binding_; }
+        ManualSwitchSendGate& SendGate() noexcept { return sendGate_; }
+        DdcCancellationToken Token() const noexcept { return token_; }
+
+    private:
+        ManualSwitchProfileBinding binding_;
+        std::wstring sendEventId_;
+        ManualSwitchSendGate sendGate_;
+        DdcCancellationSource cancellation_;
+        DdcCancellationToken token_;
+    };
+
+    // Call after taking the native serialization lock and resolving the handle.
+    // The atomic token check admits exactly this call; revocation never waits
+    // for or rolls back an admitted driver call.
+    template<typename Write>
+    std::optional<bool> TryStartInputSourceWrite(DdcCancellationToken const& cancellation, Write&& write)
+    {
+        if (cancellation.IsCanceled()) return std::nullopt;
+        return write();
+    }
+
     struct InputSourceWriteResult
     {
         bool success{};

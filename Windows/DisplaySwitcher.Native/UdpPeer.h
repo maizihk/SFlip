@@ -26,7 +26,8 @@ namespace DisplaySwitcher::Native
         bool IsRunning() const;
         int LocalPort() const;
         bool SendRaw(std::string const& data, std::wstring const& host, int port, bool trace = true,
-            std::function<bool()> const& stillValid = {}, GuardedSend const& guardedSend = {});
+            std::function<bool()> const& stillValid = {}, GuardedSend const& guardedSend = {},
+            ErrorCallback const& sendError = {});
         static bool SourceMatches(DatagramSource const& source, std::wstring const& configuredHost, int configuredPort);
         static double TimestampNow();
 
