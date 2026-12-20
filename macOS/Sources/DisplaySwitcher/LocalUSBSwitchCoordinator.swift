@@ -67,6 +67,20 @@ final class LocalUSBSwitchCoordinator {
         lastWakeAtMs = nil
     }
 
+    // Display deletion refreshes mappings without restarting USBMonitor. Preserve its matching
+    // presence baseline and wake window only while the USB execution gates are unchanged.
+    func refreshDisplayMappingsPreservingUSBState(_ configuration: LocalUSBSwitchRuntimeConfiguration) {
+        let canPreserveUSBState = self.configuration.enabled == configuration.enabled
+            && self.configuration.learning == configuration.learning
+            && self.configuration.safeState == configuration.safeState
+        self.configuration = configuration
+        guard canPreserveUSBState else {
+            baselinePresence = nil
+            lastWakeAtMs = nil
+            return
+        }
+    }
+
     func configurationChanged() {
         baselinePresence = nil
         lastWakeAtMs = nil

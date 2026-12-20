@@ -203,6 +203,196 @@ final class LocalUSBSwitchTests: XCTestCase {
         XCTAssertEqual(resolver.resolvedSelectors, ["selector-a"])
     }
 
+    func testDS029DeletingOfflineDisplayWhileUSBPresentPreservesBaselineAndUsesLatestMappings() {
+        let clock = USBVectorClock()
+        let mappings = [
+            USBVectorMapping(displayID: "deleted-display", targetInput: 16, available: false, switchSucceeds: true),
+            USBVectorMapping(displayID: "remaining-display", targetInput: 17, available: true, switchSucceeds: true)
+        ]
+        let sink = USBVectorSink(clock: clock, mappings: mappings)
+        let coordinator = LocalUSBSwitchCoordinator(
+            configuration: runtimeConfiguration(displays: mappings),
+            baselinePresence: true,
+            sink: sink,
+            nowMs: { clock.nowMs }
+        )
+
+        coordinator.refreshDisplayMappingsPreservingUSBState(runtimeConfiguration(displays: [
+            USBVectorMapping(
+                displayID: "remaining-display", targetInput: 18, available: true, switchSucceeds: true
+            )
+        ]))
+
+        XCTAssertEqual(coordinator.baselinePresence, true)
+        XCTAssertTrue(sink.actions.isEmpty, "Deleting a display must have zero hardware side effects")
+
+        _ = coordinator.observeUSB(present: false)
+        _ = coordinator.observeUSB(present: false)
+
+        let switches = sink.actions.filter { $0.kind == "switchDisplay" }
+        XCTAssertEqual(switches.count, 1)
+        XCTAssertEqual(switches.first?.displayID, "remaining-display")
+        XCTAssertEqual(switches.first?.targetInput, 18)
+        XCTAssertFalse(switches.contains { $0.displayID == "deleted-display" })
+    }
+
+    func testDS029DeletingOfflineDisplayWhileUSBAbsentPreservesBaselineAndWakesOnceOnArrival() {
+        let clock = USBVectorClock()
+        let sink = USBVectorSink(clock: clock, mappings: [])
+        let coordinator = LocalUSBSwitchCoordinator(
+            configuration: runtimeConfiguration(displays: []),
+            baselinePresence: false,
+            sink: sink,
+            nowMs: { clock.nowMs }
+        )
+
+        coordinator.refreshDisplayMappingsPreservingUSBState(runtimeConfiguration(displays: []))
+        XCTAssertEqual(coordinator.baselinePresence, false)
+        XCTAssertTrue(sink.actions.isEmpty, "Deleting a display must not wake or switch hardware")
+
+        _ = coordinator.observeUSB(present: true)
+        _ = coordinator.observeUSB(present: true)
+
+        XCTAssertEqual(sink.actions.filter { $0.kind == "wakeDisplay" }.count, 1)
+        XCTAssertFalse(sink.actions.contains { $0.kind == "switchDisplay" })
+    }
+
+    func testDS029MappingRefreshPreservesNetworkAndUSBArrivalWakeCoalescing() {
+        let clock = USBVectorClock()
+        let sink = USBVectorSink(clock: clock, mappings: [])
+        let coordinator = LocalUSBSwitchCoordinator(
+            configuration: runtimeConfiguration(displays: []),
+            baselinePresence: false,
+            sink: sink,
+            nowMs: { clock.nowMs }
+        )
+
+        coordinator.receiveAuthenticatedWakeDisplay()
+        coordinator.refreshDisplayMappingsPreservingUSBState(runtimeConfiguration(displays: []))
+        XCTAssertEqual(coordinator.baselinePresence, false)
+
+        clock.nowMs = LocalUSBSwitchCoordinator.wakeCoalescingWindowMs - 1
+        _ = coordinator.observeUSB(present: true)
+        coordinator.receiveAuthenticatedWakeDisplay()
+
+        XCTAssertEqual(sink.actions.filter { $0.kind == "wakeDisplay" }.count, 1)
+        XCTAssertEqual(coordinator.baselinePresence, true)
+    }
+
+    func testDisplayMappingRefreshResetsBaselineWhenUSBExecutionGateChanges() {
+        let changedConfigurations = [
+            runtimeConfiguration(enabled: false, displays: []),
+            runtimeConfiguration(learning: true, displays: []),
+            runtimeConfiguration(safeState: true, displays: [])
+        ]
+
+        for configuration in changedConfigurations {
+            let clock = USBVectorClock()
+            let sink = USBVectorSink(clock: clock, mappings: [])
+            let coordinator = LocalUSBSwitchCoordinator(
+                configuration: runtimeConfiguration(displays: []),
+                baselinePresence: true,
+                sink: sink,
+                nowMs: { clock.nowMs }
+            )
+
+            coordinator.refreshDisplayMappingsPreservingUSBState(configuration)
+
+            XCTAssertNil(coordinator.baselinePresence)
+            XCTAssertTrue(sink.actions.isEmpty)
+        }
+    }
+
+    func testDisplayMappingRefreshPreservesUSBStateWhenOnlyCollaborationValidityChanges() {
+        let clock = USBVectorClock()
+        let sink = USBVectorSink(clock: clock, mappings: [])
+        let coordinator = LocalUSBSwitchCoordinator(
+            configuration: runtimeConfiguration(
+                collaborationWakeEnabled: true,
+                collaborationProfileValid: true,
+                displays: []
+            ),
+            baselinePresence: true,
+            sink: sink,
+            nowMs: { clock.nowMs }
+        )
+
+        coordinator.receiveAuthenticatedWakeDisplay()
+        coordinator.refreshDisplayMappingsPreservingUSBState(runtimeConfiguration(
+            collaborationWakeEnabled: true,
+            collaborationProfileValid: false,
+            displays: []
+        ))
+
+        XCTAssertEqual(coordinator.baselinePresence, true)
+        clock.nowMs = LocalUSBSwitchCoordinator.wakeCoalescingWindowMs - 1
+        coordinator.receiveAuthenticatedWakeDisplay()
+        XCTAssertEqual(sink.actions.filter { $0.kind == "wakeDisplay" }.count, 1)
+    }
+
+    func testFullConfigurationTransitionsStillRequireFreshPresenceBaseline() {
+        let transitions: [(String, (LocalUSBSwitchCoordinator) -> Void)] = [
+            ("trigger device replacement", { coordinator in
+                coordinator.updateConfiguration(self.runtimeConfiguration(displays: []))
+            }),
+            ("disable then re-enable", { coordinator in
+                coordinator.updateConfiguration(self.runtimeConfiguration(enabled: false, displays: []))
+                coordinator.updateConfiguration(self.runtimeConfiguration(displays: []))
+            }),
+            ("enter then exit learning", { coordinator in
+                coordinator.updateConfiguration(self.runtimeConfiguration(learning: true, displays: []))
+                coordinator.updateConfiguration(self.runtimeConfiguration(displays: []))
+            }),
+            ("enter then recover from safe state", { coordinator in
+                coordinator.updateConfiguration(self.runtimeConfiguration(safeState: true, displays: []))
+                coordinator.updateConfiguration(self.runtimeConfiguration(displays: []))
+            })
+        ]
+
+        for (name, transition) in transitions {
+            let clock = USBVectorClock()
+            let sink = USBVectorSink(clock: clock, mappings: [])
+            let coordinator = LocalUSBSwitchCoordinator(
+                configuration: runtimeConfiguration(displays: []),
+                baselinePresence: true,
+                sink: sink,
+                nowMs: { clock.nowMs }
+            )
+
+            transition(coordinator)
+
+            XCTAssertNil(coordinator.baselinePresence, name)
+            XCTAssertTrue(coordinator.observeUSB(present: false), name)
+            XCTAssertTrue(sink.actions.isEmpty, "\(name) must not act on its fresh baseline")
+            XCTAssertFalse(coordinator.observeUSB(present: true), name)
+            XCTAssertEqual(sink.actions.filter { $0.kind == "wakeDisplay" }.count, 1, name)
+        }
+    }
+
+    private func runtimeConfiguration(
+        enabled: Bool = true,
+        learning: Bool = false,
+        safeState: Bool = false,
+        collaborationWakeEnabled: Bool = false,
+        collaborationProfileValid: Bool = false,
+        displays: [USBVectorMapping]
+    ) -> LocalUSBSwitchRuntimeConfiguration {
+        LocalUSBSwitchRuntimeConfiguration(
+            enabled: enabled,
+            learning: learning,
+            safeState: safeState,
+            collaborationWakeEnabled: collaborationWakeEnabled,
+            collaborationProfileValid: collaborationProfileValid,
+            displays: displays.map {
+                LocalUSBSwitchDisplay(
+                    displayID: $0.displayID,
+                    targetInput: $0.targetInput,
+                    available: $0.available
+                )
+            }
+        )
+    }
+
     private func makeDepartureCoordinator(
         displayIDs: [String],
         sink: LocalUSBSwitchActionSink

@@ -1,5 +1,14 @@
 # macOS 交接记录
 
+## DS-008 / DS-029 P2 USB 基线连续性复核（2026-12-20）
+
+- 基线与范围：分支 `codex/macos-usb-baseline`，基线 `d082f83`；仅修改 macOS USB coordinator、删除后运行时刷新、对应 XCTest、本平台清单与交接。不改协议、schema、版本、Windows、USBMonitor 架构或真实硬件路径。
+- 存在性根因：`USBMonitor` 在离线显示器删除后按设计不重启并保留 `lastPresence`，但 `reloadRuntimeAfterDisplayDeletion()` 调用 `LocalUSBSwitchCoordinator.updateConfiguration`，无条件清空 `baselinePresence` 和 `lastWakeAtMs`。因此下一条真实相反 presence 通知会被误当作初始基线吞掉；同时删除这种纯映射变化会意外打断网络 `wake_display` 与 USB 接入的 2 秒唤醒合并窗口。
+- 最小修复：新增仅供删除映射刷新使用的 `refreshDisplayMappingsPreservingUSBState`。它始终采用最新显示器映射，并且只有 USB enabled、learning、safeState 三个执行门均未变化时才保留 presence/唤醒窗口；删除导致启用状态变化时仍重置。协同唤醒开关或配置有效性不是 USB presence 触发条件，不因此丢弃基线。普通 reload、触发设备变更、禁用/启用、学习和安全状态仍走既有完整 `updateConfiguration`，没有全局取消重置。
+- 异步审查：删除确认 sheet 返回后会重新校验删除资格；原子保存成功才同步调用 `onDisplayDeleted`，失败先进入配置安全状态且不执行删除回调。设置保存、sheet completion、删除回调与 USBMonitor presence 回调均串行落到主线程；任一先到事件使用当时一致配置，删除回调完成后事件使用已移除显示器的最新映射。触发设备学习/更换会 stop/start monitor 并走完整重置，重新检测不经过删除专用入口。
+- 测试新增：已接入时删除离线显示器后拔出只按最新剩余映射切换一次；已离开时删除后接入只唤醒一次；删除本身零硬件副作用；重复通知幂等；被删显示器不进入请求；执行门变化和完整配置转换重新建基线；仅协同有效性变化保留 USB 基线；网络唤醒与 USB 接入继续在 2 秒内合并。测试只使用模拟时钟和 action sink。
+- 验证边界：编辑前静态验收探针因缺少删除专用刷新按预期失败，修改后源码/测试合同探针通过，`git diff --check` 通过。公共合同验证器因本机缺少 `jsonschema` 未运行，`build-app.sh` 因没有 `/usr/bin/xcodebuild` 按预期无法执行；当前 Linux 环境也没有 Swift/Xcode，故 XCTest 与 codesign 待 macOS runner。未执行真实 USB、DDC、网络、唤醒或系统修改，GUI/实机项目保持待验。
+
 ## DS-055 双端统一发布 2.4.1（2026-09-17）
 
 - 用户授权正式发布；基线 `main@d491be4`，协调分支 `codex/windows-release-2-4-1`。本次双端版本统一为 2.4.1（build 25），不修改协议、配置格式或运行时逻辑。

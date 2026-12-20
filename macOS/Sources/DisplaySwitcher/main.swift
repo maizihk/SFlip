@@ -2042,7 +2042,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Handof
 
         // A deletion is configuration-only: refresh the safety projections in memory, but do not
         // restart USB monitoring, stop/start the peer listener, or schedule network probes.
-        localUSBSwitchCoordinator.updateConfiguration(
+        localUSBSwitchCoordinator.refreshDisplayMappingsPreservingUSBState(
             localUSBRuntimeConfiguration(document: document)
         )
         _ = applyPeerRuntimeConfiguration(document)
