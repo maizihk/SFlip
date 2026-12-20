@@ -849,6 +849,32 @@ namespace
             !changedCredential.CanContinueProfileSend(capturedRoute, endpoint),
             L"DS-004/W-039 P2: 关闭、删除、重绑或凭据变化后不得发送终结报文");
 
+        ManualSwitchSendGate sendGate;
+        sendGate.Begin(eventA);
+        auto handoverBeforeConflict = sendGate.Authorize(eventA, false);
+        auto handoverSentFirst = sendGate.IsValid(handoverBeforeConflict) &&
+            config.CanContinueProfileSend(capturedRoute, endpoint);
+        auto cancelAfterHandover = sendGate.Authorize(eventA, true);
+        auto cancelSentSecond = sendGate.IsValid(cancelAfterHandover) &&
+            routeConflict.CanContinueProfileSend(capturedRoute, endpoint);
+        Check(handoverSentFirst && cancelSentSecond && !sendGate.IsValid(handoverBeforeConflict),
+            L"DS-004/W-039 P2: 旧handover先完成时冲突终结仍可随后发送且旧令牌立即失效");
+        sendGate.Finish(cancelAfterHandover);
+
+        sendGate.Begin(eventA);
+        auto delayedHandover = sendGate.Authorize(eventA, false);
+        auto cancelBeforeDnsCompletes = sendGate.Authorize(eventA, true);
+        auto duplicateTerminal = sendGate.Authorize(eventA, true);
+        auto cancelSentFirst = sendGate.IsValid(cancelBeforeDnsCompletes) &&
+            routeConflict.CanContinueProfileSend(capturedRoute, endpoint);
+        auto delayedHandoverSent = sendGate.IsValid(delayedHandover) &&
+            routeConflict.CanContinueProfileSend(capturedRoute, endpoint);
+        Check(cancelSentFirst && !delayedHandoverSent && !duplicateTerminal,
+            L"DS-004/W-039 P2: 冲突先发生时DNS后的最终门必须拒绝旧handover且终结最多授权一次");
+        sendGate.Finish(cancelBeforeDnsCompletes);
+        Check(!sendGate.IsValid(cancelBeforeDnsCompletes),
+            L"DS-004/W-039 P2: 终结发送完成后必须撤销一次性授权");
+
         auto runSwitch = [&](bool readyConfirmation)
         {
             ManualSwitchProfileBinding selected;

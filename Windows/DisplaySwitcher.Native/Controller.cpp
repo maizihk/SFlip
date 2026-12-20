@@ -163,6 +163,7 @@ namespace DisplaySwitcher::Native
         ++configurationGeneration_;
         v2KeyCache_.Clear();
         manualSwitchProfile_.Clear();
+        manualSwitchSendGate_.Reset();
         ++sideEffectGeneration_;
         sideEffectGate_.Block();
         trayDdcWrites_.CancelPending();
@@ -478,7 +479,11 @@ namespace DisplaySwitcher::Native
                 break;
             }
         }
-        if (v2StateMachine_->Snapshot().activeEventId.empty()) manualSwitchProfile_.Clear();
+        if (v2StateMachine_->Snapshot().activeEventId.empty())
+        {
+            manualSwitchSendGate_.CancelRegular(manualSwitchProfile_.EventId());
+            manualSwitchProfile_.Clear();
+        }
     }
 
     void Controller::AdvanceStateMachine()
@@ -884,14 +889,27 @@ namespace DisplaySwitcher::Native
                 profile = &*found;
         }
         if (!profile || EqualId(profile->peerEndpointId, config.localEndpointId) || !IsPeerListening(config.listenPort)) return;
+        std::optional<ManualSwitchSendToken> manualToken;
+        if (manualSwitchProfile_.MatchesEvent(action.eventId))
+        {
+            auto terminal = action.type == L"committed" || action.type == L"cancelled";
+            auto token = manualSwitchSendGate_.Authorize(action.eventId, terminal);
+            if (!token) return;
+            manualToken = std::move(token);
+        }
         auto selectedProfile = *profile;
         auto configurationGeneration = configurationGeneration_.load();
         std::weak_ptr<Controller> weak = shared_from_this();
         std::thread([weak, action, config = std::move(config), profile = std::move(selectedProfile),
-            configurationGeneration]
+            configurationGeneration, manualToken = std::move(manualToken)]
         {
             auto self = weak.lock();
-            if (!self || self->disposed_ || self->configurationGeneration_.load() != configurationGeneration) return;
+            if (!self) return;
+            if (self->disposed_ || self->configurationGeneration_.load() != configurationGeneration)
+            {
+                if (manualToken) self->manualSwitchSendGate_.Finish(*manualToken);
+                return;
+            }
             auto now = static_cast<int64_t>(UdpPeer::TimestampNow());
             auto cacheKey = action.type + L"|" + action.eventId + L"|" + action.endpointId;
             V2Message message;
@@ -917,12 +935,30 @@ namespace DisplaySwitcher::Native
                     self->v2OutgoingMessages_.emplace(cacheKey, message);
                 }
             }
-            catch (...) { return; }
-            if (self->disposed_ || self->configurationGeneration_.load() != configurationGeneration) return;
-            auto currentConfig = self->Config();
-            if (!currentConfig.CanContinueProfileSend(profile, action.endpointId)) return;
+            catch (...)
+            {
+                if (manualToken) self->manualSwitchSendGate_.Finish(*manualToken);
+                return;
+            }
+            if (self->disposed_ || self->configurationGeneration_.load() != configurationGeneration)
+            {
+                if (manualToken) self->manualSwitchSendGate_.Finish(*manualToken);
+                return;
+            }
+            auto stillValid = [weak, configurationGeneration, profile, endpointId = action.endpointId, manualToken]
+            {
+                auto current = weak.lock();
+                if (!current || current->disposed_ ||
+                    current->configurationGeneration_.load() != configurationGeneration) return false;
+                auto currentConfig = current->Config();
+                if (current->disposed_ ||
+                    current->configurationGeneration_.load() != configurationGeneration ||
+                    !currentConfig.CanContinueProfileSend(profile, endpointId)) return false;
+                return !manualToken || current->manualSwitchSendGate_.IsValid(*manualToken);
+            };
             self->peer_->SendRaw(SerializeV2Message(message), profile.peerHost, profile.peerPort,
-                action.type != L"status_probe" && action.type != L"status_response");
+                action.type != L"status_probe" && action.type != L"status_response", stillValid);
+            if (manualToken) self->manualSwitchSendGate_.Finish(*manualToken);
         }).detach();
     }
 
@@ -1103,6 +1139,7 @@ namespace DisplaySwitcher::Native
                 SetStatus(UiMessage(L"协同 endpoint 配置有冲突，未执行切换"));
                 return;
             }
+            manualSwitchSendGate_.Begin(eventId);
             ApplyV2Actions(v2StateMachine_->OnManualSelect(NowMilliseconds(), profile->peerEndpointId, eventId));
             return;
         }

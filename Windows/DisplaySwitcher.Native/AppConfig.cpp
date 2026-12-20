@@ -565,10 +565,63 @@ namespace
 
 namespace DisplaySwitcher::Native
 {
+    void ManualSwitchSendGate::Begin(std::wstring const& eventId)
+    {
+        std::scoped_lock lock(mutex_);
+        if (++nextGeneration_ == 0) ++nextGeneration_;
+        regularGeneration_ = nextGeneration_;
+        regularEventId_ = eventId;
+    }
+
+    ManualSwitchSendToken ManualSwitchSendGate::Authorize(
+        std::wstring const& eventId, bool terminal)
+    {
+        std::scoped_lock lock(mutex_);
+        if (regularGeneration_ == 0 || !EqualInsensitive(regularEventId_, eventId)) return {};
+        if (!terminal) return { regularGeneration_, regularEventId_, false };
+        if (++nextGeneration_ == 0) ++nextGeneration_;
+        auto token = ManualSwitchSendToken{ nextGeneration_, regularEventId_, true };
+        terminalGenerations_.insert(token.generation);
+        regularGeneration_ = 0;
+        regularEventId_.clear();
+        return token;
+    }
+
+    bool ManualSwitchSendGate::IsValid(ManualSwitchSendToken const& token) const
+    {
+        if (!token) return false;
+        std::scoped_lock lock(mutex_);
+        if (token.terminal) return terminalGenerations_.contains(token.generation);
+        return token.generation == regularGeneration_ &&
+            EqualInsensitive(token.eventId, regularEventId_);
+    }
+
+    void ManualSwitchSendGate::Finish(ManualSwitchSendToken const& token)
+    {
+        if (!token.terminal) return;
+        std::scoped_lock lock(mutex_);
+        terminalGenerations_.erase(token.generation);
+    }
+
+    void ManualSwitchSendGate::CancelRegular(std::wstring const& eventId)
+    {
+        std::scoped_lock lock(mutex_);
+        if (!EqualInsensitive(regularEventId_, eventId)) return;
+        regularGeneration_ = 0;
+        regularEventId_.clear();
+    }
+
+    void ManualSwitchSendGate::Reset()
+    {
+        std::scoped_lock lock(mutex_);
+        regularGeneration_ = 0;
+        regularEventId_.clear();
+        terminalGenerations_.clear();
+    }
+
     bool ManualSwitchProfileBinding::Bind(AppConfig const& config,
         std::wstring const& profileId, std::wstring const& eventId)
     {
-        Clear();
         auto profile = config.FindCollaborationProfile(profileId);
         if (eventId.empty() || !profile || !config.CanCoordinateWithProfile(profileId)) return false;
         profileId_ = profile->id;

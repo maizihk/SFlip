@@ -36,6 +36,32 @@ namespace DisplaySwitcher::Native
         std::wstring profileId;
     };
 
+    struct ManualSwitchSendToken
+    {
+        uint64_t generation{};
+        std::wstring eventId;
+        bool terminal{};
+        explicit operator bool() const noexcept { return generation != 0; }
+    };
+
+    class ManualSwitchSendGate final
+    {
+    public:
+        void Begin(std::wstring const& eventId);
+        ManualSwitchSendToken Authorize(std::wstring const& eventId, bool terminal);
+        bool IsValid(ManualSwitchSendToken const& token) const;
+        void Finish(ManualSwitchSendToken const& token);
+        void CancelRegular(std::wstring const& eventId);
+        void Reset();
+
+    private:
+        mutable std::mutex mutex_;
+        uint64_t nextGeneration_{};
+        uint64_t regularGeneration_{};
+        std::wstring regularEventId_;
+        std::set<uint64_t> terminalGenerations_;
+    };
+
     class ManualSwitchProfileBinding final
     {
     public:
