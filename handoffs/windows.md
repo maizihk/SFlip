@@ -11,6 +11,14 @@
 - 验证：修改前的生产状态机临时跨平台回归实际失败（250 ms 漂移导致 600 ms 不兜底、首次 601 ms 补发、离线安全条件未形成固定兜底）；修改后同一生产源转换构建通过固定/漂移/离线/过期/边界/一次提交检查，并通过 ASan/UBSan。公共 JSON 语法通过；完整 `validate.py` 因本机缺少 `jsonschema` 未运行。Linux 无 PowerShell/MSBuild，未运行 Windows 原生测试或 x64 Release。
 - 未执行真实网络、USB、DDC、输入源、唤醒或系统修改。仍需 Windows CI/Windows 开发环境运行完整原生测试和 `Windows/build-windows.ps1` x64 Release。
 
+## DS-004 / W-039 P2 手动 profile 稳定选择复核
+
+- 分支 `codex/windows-profile-selection`，基线 `d082f83`。根因触发链为：托盘传入稳定 profile ID，`ManualSwitch` 却只把 endpoint 交给 v2 状态机；`target_ready` 或 600 ms 降级产生 `RequestSwitch` 后，`ApplyV2Actions` 再按 endpoint 从配置列表取第一项。同 endpoint 的 A 关闭、B 开启且 A 排在前面时，因此错误选中 A，并由 `SwitchToProfile` 的有效性检查拒绝，未执行用户明确选择的 B。
+- 修复限定在 Windows `Controller` / `AppConfig` 与模拟测试：新增 event→稳定 profile ID→endpoint 绑定，建立绑定时复用 `CanCoordinateWithProfile` 的完整性、启用、v2、自身 endpoint 和唯一性判断；发送与切换都按绑定重新解析当前同一 profile。配置重排不影响选择，映射修改仍属于原 profile；关闭、删除、重绑、不完整或双开启冲突不会转移到其他配置。
+- `RequestSwitch` 解析失败时以失败完成状态机并清理 switching；配置重新应用、事件完成或取消时清除绑定。`handover_request`、`target_ready`、600 ms、DDC 与 `committed` 的协议时序不变，不修改共享协议、schema、版本或旧 C#。
+- 新模拟回归覆盖同 endpoint A 关 B 开选 B 及反向、重排、两开启冲突、不存在、不完整、事件中修改/关闭/删除/重绑、`target_ready`、600 ms 降级、映射隔离、失败清理以及无重复 DDC/`committed`。测试仅使用模拟配置、时间与状态机；未执行真实网络、USB、DDC、输入源、唤醒或系统修改。
+- 本机为 Linux 且无 PowerShell/MSBuild，完整 Windows 原生测试与 x64 Release 未在本机运行，需 Windows CI/环境补验；真实双机手动切换仍需用户明确授权。
+
 ## W-051 双端统一发布 2.4.1（2026-09-17）
 
 - 用户授权正式发布；基线 `main@d491be4`，协调分支 `codex/windows-release-2-4-1`。本次 Windows 版本更新为 2.4.1.25，macOS 同步为 2.4.1（build 25）。

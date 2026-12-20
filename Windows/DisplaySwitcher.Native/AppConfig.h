@@ -28,6 +28,24 @@ namespace DisplaySwitcher::Native
 
     enum class PeerRouteCacheUpdate { Invalid, Unchanged, Changed };
 
+    struct AppConfig;
+
+    class ManualSwitchProfileBinding final
+    {
+    public:
+        bool Bind(AppConfig const& config, std::wstring const& profileId,
+            std::wstring const& eventId);
+        CollaborationProfile const* Resolve(AppConfig const& config,
+            std::wstring const& eventId, std::wstring const& endpointId) const;
+        bool MatchesEvent(std::wstring const& eventId) const noexcept;
+        void Clear() noexcept;
+
+    private:
+        std::wstring profileId_;
+        std::wstring eventId_;
+        std::wstring endpointId_;
+    };
+
     struct AppConfig
     {
         UsbSwitchConfig usbSwitch;

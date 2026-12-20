@@ -162,6 +162,7 @@ namespace DisplaySwitcher::Native
     {
         ++configurationGeneration_;
         v2KeyCache_.Clear();
+        manualSwitchProfile_.Clear();
         ++sideEffectGeneration_;
         sideEffectGate_.Block();
         trayDdcWrites_.CancelPending();
@@ -451,11 +452,15 @@ namespace DisplaySwitcher::Native
             }
             case V2Action::Kind::RequestSwitch:
             {
-                if (profileDetectionActive_) break;
+                if (profileDetectionActive_)
+                {
+                    ApplyV2Actions(v2StateMachine_->OnSwitchCompleted(NowMilliseconds(), action.eventId, false));
+                    break;
+                }
                 auto config = Config();
-                auto profile = std::find_if(config.collaborationProfiles.begin(), config.collaborationProfiles.end(),
-                    [&](auto const& candidate) { return EqualId(candidate.peerEndpointId, action.endpointId); });
-                if (profile != config.collaborationProfiles.end()) SwitchToProfile(profile->id, action.eventId);
+                auto profile = manualSwitchProfile_.Resolve(config, action.eventId, action.endpointId);
+                if (profile) SwitchToProfile(profile->id, action.eventId);
+                else ApplyV2Actions(v2StateMachine_->OnSwitchCompleted(NowMilliseconds(), action.eventId, false));
                 break;
             }
             case V2Action::Kind::SetPeerReachable:
@@ -473,6 +478,7 @@ namespace DisplaySwitcher::Native
                 break;
             }
         }
+        if (v2StateMachine_->Snapshot().activeEventId.empty()) manualSwitchProfile_.Clear();
     }
 
     void Controller::AdvanceStateMachine()
@@ -861,14 +867,23 @@ namespace DisplaySwitcher::Native
     {
         if (disposed_ || !peer_ || !sideEffectGate_.AllowsSideEffects()) return;
         auto config = Config();
-        auto profile = std::find_if(config.collaborationProfiles.begin(), config.collaborationProfiles.end(), [&](auto const& candidate)
+        CollaborationProfile const* profile{};
+        if (manualSwitchProfile_.MatchesEvent(action.eventId))
         {
-            return candidate.coordinationEnabled && candidate.peerProtocolVersion == 2 && EqualId(candidate.peerEndpointId, action.endpointId);
-        });
-        if (profile == config.collaborationProfiles.end() || EqualId(profile->peerEndpointId, config.localEndpointId) ||
-            std::count_if(config.collaborationProfiles.begin(), config.collaborationProfiles.end(), [&](auto const& candidate)
-            { return candidate.coordinationEnabled && candidate.peerProtocolVersion == 2 && EqualId(candidate.peerEndpointId, action.endpointId); }) != 1) return;
-        if (!IsPeerListening(config.listenPort)) return;
+            profile = manualSwitchProfile_.Resolve(config, action.eventId, action.endpointId);
+        }
+        else
+        {
+            auto found = std::find_if(config.collaborationProfiles.begin(), config.collaborationProfiles.end(), [&](auto const& candidate)
+            {
+                return candidate.coordinationEnabled && candidate.peerProtocolVersion == 2 && EqualId(candidate.peerEndpointId, action.endpointId);
+            });
+            if (found != config.collaborationProfiles.end() &&
+                std::count_if(config.collaborationProfiles.begin(), config.collaborationProfiles.end(), [&](auto const& candidate)
+                { return candidate.coordinationEnabled && candidate.peerProtocolVersion == 2 && EqualId(candidate.peerEndpointId, action.endpointId); }) == 1)
+                profile = &*found;
+        }
+        if (!profile || EqualId(profile->peerEndpointId, config.localEndpointId) || !IsPeerListening(config.listenPort)) return;
         auto selectedProfile = *profile;
         auto configurationGeneration = configurationGeneration_.load();
         std::weak_ptr<Controller> weak = shared_from_this();
@@ -1079,14 +1094,13 @@ namespace DisplaySwitcher::Native
         auto config = Config(); auto profile = config.FindCollaborationProfile(profileId);
         if (profile && profile->coordinationEnabled && profile->peerProtocolVersion == 2 && IsValidDisplayId(profile->peerEndpointId) && v2StateMachine_)
         {
-            if (EqualId(profile->peerEndpointId, config.localEndpointId) ||
-                std::count_if(config.collaborationProfiles.begin(), config.collaborationProfiles.end(), [&](auto const& candidate)
-                { return candidate.coordinationEnabled && candidate.peerProtocolVersion == 2 && EqualId(candidate.peerEndpointId, profile->peerEndpointId); }) != 1)
+            auto eventId = NewEventId();
+            if (!manualSwitchProfile_.Bind(config, profileId, eventId))
             {
                 SetStatus(UiMessage(L"协同 endpoint 配置有冲突，未执行切换"));
                 return;
             }
-            ApplyV2Actions(v2StateMachine_->OnManualSelect(NowMilliseconds(), profile->peerEndpointId, NewEventId()));
+            ApplyV2Actions(v2StateMachine_->OnManualSelect(NowMilliseconds(), profile->peerEndpointId, eventId));
             return;
         }
         SwitchToProfile(profileId);
