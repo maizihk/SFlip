@@ -596,6 +596,18 @@ namespace DisplaySwitcher::Native
             EqualInsensitive(token.eventId, regularEventId_);
     }
 
+    std::optional<int> ManualSwitchSendGate::WithValidToken(
+        ManualSwitchSendToken const& token, std::function<int()> const& operation)
+    {
+        if (!token || !operation) return std::nullopt;
+        std::scoped_lock lock(mutex_);
+        auto valid = token.terminal ? terminalGenerations_.contains(token.generation) :
+            (token.generation == regularGeneration_ &&
+                EqualInsensitive(token.eventId, regularEventId_));
+        if (!valid) return std::nullopt;
+        return operation();
+    }
+
     void ManualSwitchSendGate::Finish(ManualSwitchSendToken const& token)
     {
         if (!token.terminal) return;

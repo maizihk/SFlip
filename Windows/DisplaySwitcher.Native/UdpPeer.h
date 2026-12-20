@@ -13,6 +13,8 @@ namespace DisplaySwitcher::Native
         };
         using MessageCallback = std::function<void(Datagram const&)>;
         using ErrorCallback = std::function<void(std::wstring const&)>;
+        using SendOperation = std::function<int()>;
+        using GuardedSend = std::function<std::optional<int>(SendOperation const&)>;
 
         UdpPeer(MessageCallback messageCallback, ErrorCallback errorCallback);
         ~UdpPeer();
@@ -24,7 +26,7 @@ namespace DisplaySwitcher::Native
         bool IsRunning() const;
         int LocalPort() const;
         bool SendRaw(std::string const& data, std::wstring const& host, int port, bool trace = true,
-            std::function<bool()> const& stillValid = {});
+            std::function<bool()> const& stillValid = {}, GuardedSend const& guardedSend = {});
         static bool SourceMatches(DatagramSource const& source, std::wstring const& configuredHost, int configuredPort);
         static double TimestampNow();
 

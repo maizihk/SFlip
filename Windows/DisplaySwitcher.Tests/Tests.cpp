@@ -852,25 +852,33 @@ namespace
         ManualSwitchSendGate sendGate;
         sendGate.Begin(eventA);
         auto handoverBeforeConflict = sendGate.Authorize(eventA, false);
-        auto handoverSentFirst = sendGate.IsValid(handoverBeforeConflict) &&
-            config.CanContinueProfileSend(capturedRoute, endpoint);
+        int handoverCalls{};
+        auto handoverSentFirst = sendGate.WithValidToken(handoverBeforeConflict, [&]
+            { ++handoverCalls; return 1; });
         auto cancelAfterHandover = sendGate.Authorize(eventA, true);
-        auto cancelSentSecond = sendGate.IsValid(cancelAfterHandover) &&
-            routeConflict.CanContinueProfileSend(capturedRoute, endpoint);
-        Check(handoverSentFirst && cancelSentSecond && !sendGate.IsValid(handoverBeforeConflict),
-            L"DS-004/W-039 P2: 旧handover先完成时冲突终结仍可随后发送且旧令牌立即失效");
+        int cancelCalls{};
+        auto cancelSentSecond = sendGate.WithValidToken(cancelAfterHandover, [&]
+            { ++cancelCalls; return 1; });
+        Check(config.CanContinueProfileSend(capturedRoute, endpoint) &&
+            routeConflict.CanContinueProfileSend(capturedRoute, endpoint) &&
+            handoverSentFirst == 1 && cancelSentSecond == 1 && handoverCalls == 1 &&
+            cancelCalls == 1 && !sendGate.IsValid(handoverBeforeConflict),
+            L"DS-004/W-039 P2: 旧handover先进入发送临界区时完成后才允许冲突终结发送");
         sendGate.Finish(cancelAfterHandover);
 
         sendGate.Begin(eventA);
         auto delayedHandover = sendGate.Authorize(eventA, false);
         auto cancelBeforeDnsCompletes = sendGate.Authorize(eventA, true);
         auto duplicateTerminal = sendGate.Authorize(eventA, true);
-        auto cancelSentFirst = sendGate.IsValid(cancelBeforeDnsCompletes) &&
-            routeConflict.CanContinueProfileSend(capturedRoute, endpoint);
-        auto delayedHandoverSent = sendGate.IsValid(delayedHandover) &&
-            routeConflict.CanContinueProfileSend(capturedRoute, endpoint);
-        Check(cancelSentFirst && !delayedHandoverSent && !duplicateTerminal,
-            L"DS-004/W-039 P2: 冲突先发生时DNS后的最终门必须拒绝旧handover且终结最多授权一次");
+        int delayedHandoverCalls{};
+        auto cancelSentFirst = sendGate.WithValidToken(cancelBeforeDnsCompletes, [] { return 1; });
+        auto delayedHandoverSent = sendGate.WithValidToken(delayedHandover, [&]
+            { ++delayedHandoverCalls; return 1; });
+        Check(routeConflict.CanContinueProfileSend(capturedRoute, endpoint) &&
+            !sendGate.IsValid(delayedHandover) && cancelSentFirst == 1 &&
+            !delayedHandoverSent && delayedHandoverCalls == 0 &&
+            !duplicateTerminal,
+            L"DS-004/W-039 P2: 冲突先授权终结时发送临界区必须拒绝旧handover且终结最多一次");
         sendGate.Finish(cancelBeforeDnsCompletes);
         Check(!sendGate.IsValid(cancelBeforeDnsCompletes),
             L"DS-004/W-039 P2: 终结发送完成后必须撤销一次性授权");

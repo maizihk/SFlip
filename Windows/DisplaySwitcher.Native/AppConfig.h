@@ -50,6 +50,8 @@ namespace DisplaySwitcher::Native
         void Begin(std::wstring const& eventId);
         ManualSwitchSendToken Authorize(std::wstring const& eventId, bool terminal);
         bool IsValid(ManualSwitchSendToken const& token) const;
+        std::optional<int> WithValidToken(ManualSwitchSendToken const& token,
+            std::function<int()> const& operation);
         void Finish(ManualSwitchSendToken const& token);
         void CancelRegular(std::wstring const& eventId);
         void Reset();

@@ -141,7 +141,7 @@ namespace DisplaySwitcher::Native
     }
 
     bool UdpPeer::SendRaw(std::string const& data, std::wstring const& host, int port, bool trace,
-        std::function<bool()> const& stillValid)
+        std::function<bool()> const& stillValid, GuardedSend const& guardedSend)
     {
         if (host.empty()) return false;
         auto started = std::chrono::steady_clock::now();
@@ -172,14 +172,20 @@ namespace DisplaySwitcher::Native
             FreeAddrInfoW(addresses);
             return false;
         }
-        auto sent = sendto(socket, data.data(), static_cast<int>(data.size()), 0,
-            addresses->ai_addr, static_cast<int>(addresses->ai_addrlen));
+        auto sendOperation = [&]
+        {
+            return sendto(socket, data.data(), static_cast<int>(data.size()), 0,
+                addresses->ai_addr, static_cast<int>(addresses->ai_addrlen));
+        };
+        std::optional<int> sent = guardedSend ? guardedSend(sendOperation) :
+            std::optional<int>{ sendOperation() };
         FreeAddrInfoW(addresses);
+        if (!sent) return false;
         auto totalMilliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - started).count();
         if (trace) WriteDiagnostic("udp.send resolve_ok=1 resolve_ms=" + std::to_string(resolvedMilliseconds) +
             " total_ms=" + std::to_string(totalMilliseconds));
-        if (sent == SOCKET_ERROR)
+        if (*sent == SOCKET_ERROR)
         {
             Report(::DisplaySwitcher::Native::UiFormat(L"发送失败：{error}", {{L"error", SocketError(WSAGetLastError())}}));
             return false;
