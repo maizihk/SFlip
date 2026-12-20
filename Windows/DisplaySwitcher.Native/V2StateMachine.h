@@ -73,6 +73,7 @@ namespace DisplaySwitcher::Native
         std::vector<V2Action> StartDirected(int64_t nowMs, std::wstring const& endpointId, std::wstring const& eventId, std::wstring const& intent);
         std::vector<V2Action> Clear(std::wstring const& reason, V2CoordinatorState finalState);
         bool Seen(std::wstring const& type, std::wstring const& endpointId, std::wstring const& eventId);
+        bool EventExpired(int64_t nowMs) const;
         void CancelTimers();
 
         std::wstring localEndpointId_;
@@ -81,9 +82,11 @@ namespace DisplaySwitcher::Native
         std::wstring activeEventId_;
         std::wstring lockedTargetEndpointId_;
         std::vector<V2Target> enabledTargets_;
+        std::optional<int64_t> eventStartedMs_;
         std::optional<int64_t> retryDueMs_;
         std::optional<int64_t> fallbackDueMs_;
         int requestCount_{};
+        int nextRetryOrdinal_{};
         std::wstring incomingIntent_;
         std::set<std::wstring> seenMessages_;
     };

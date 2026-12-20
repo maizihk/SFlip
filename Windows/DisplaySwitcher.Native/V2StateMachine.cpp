@@ -4,6 +4,8 @@
 namespace
 {
     constexpr int64_t RetryMilliseconds = 150;
+    constexpr int64_t FallbackMilliseconds = 600;
+    constexpr int64_t EventValidityMilliseconds = 10000;
     constexpr int MaximumRequests = 4;
 
     bool Equal(std::wstring const& left, std::wstring const& right) { return _wcsicmp(left.c_str(), right.c_str()) == 0; }
@@ -34,9 +36,15 @@ namespace DisplaySwitcher::Native
         return !seenMessages_.insert(std::move(key)).second;
     }
 
+    bool V2StateMachine::EventExpired(int64_t nowMs) const
+    {
+        return eventStartedMs_ && nowMs > *eventStartedMs_ + EventValidityMilliseconds;
+    }
+
     void V2StateMachine::CancelTimers()
     {
-        retryDueMs_.reset(); fallbackDueMs_.reset(); requestCount_ = 0;
+        eventStartedMs_.reset(); retryDueMs_.reset(); fallbackDueMs_.reset();
+        requestCount_ = 0; nextRetryOrdinal_ = 0;
     }
 
     std::vector<V2Action> V2StateMachine::Clear(std::wstring const& reason, V2CoordinatorState finalState)
@@ -59,7 +67,13 @@ namespace DisplaySwitcher::Native
         CancelTimers(); activeEventId_ = eventId; lockedTargetEndpointId_ = endpointId; incomingIntent_ = intent;
         state_ = target->reachable ? V2CoordinatorState::AwaitingReady : V2CoordinatorState::Switching;
         requestCount_ = 1;
-        if (target->reachable) retryDueMs_ = nowMs + RetryMilliseconds;
+        if (target->reachable)
+        {
+            eventStartedMs_ = nowMs;
+            nextRetryOrdinal_ = 1;
+            retryDueMs_ = nowMs + RetryMilliseconds;
+            fallbackDueMs_ = nowMs + FallbackMilliseconds;
+        }
         auto actions = std::vector<V2Action>{ { V2Action::Kind::LockTarget, {}, {}, endpointId },
             { V2Action::Kind::SendMessage, L"handover_request", eventId, endpointId, {}, intent } };
         if (!target->reachable)
@@ -95,11 +109,12 @@ namespace DisplaySwitcher::Native
         return { { V2Action::Kind::RequestWake, {}, eventId } };
     }
 
-    std::vector<V2Action> V2StateMachine::OnTargetReady(int64_t, std::wstring const& endpointId, std::wstring const& eventId, bool authenticated, bool)
+    std::vector<V2Action> V2StateMachine::OnTargetReady(int64_t nowMs, std::wstring const& endpointId, std::wstring const& eventId, bool authenticated, bool)
     {
         if (!authenticated) return { { V2Action::Kind::IgnoreMessage, {}, eventId, endpointId, L"authentication_failed" } };
         if (state_ != V2CoordinatorState::AwaitingReady || !Equal(activeEventId_, eventId) || !Equal(lockedTargetEndpointId_, endpointId))
             return { { V2Action::Kind::IgnoreMessage, {}, eventId, endpointId, L"no_pending_event" } };
+        if (EventExpired(nowMs)) return Clear(L"peer_unavailable", V2CoordinatorState::Cancelled);
         CancelTimers(); state_ = V2CoordinatorState::Switching;
         return { { V2Action::Kind::RequestSwitch, {}, eventId, endpointId } };
     }
@@ -161,28 +176,31 @@ namespace DisplaySwitcher::Native
 
     std::vector<V2Action> V2StateMachine::Advance(int64_t nowMs, bool includeExactDue)
     {
-        auto due = [&](std::optional<int64_t> value) { return value && (nowMs > *value || (includeExactDue && nowMs == *value)); };
-        std::vector<V2Action> actions;
-        if (due(retryDueMs_))
-        {
-            retryDueMs_.reset();
-            if (state_ == V2CoordinatorState::AwaitingReady && !activeEventId_.empty() && requestCount_ < MaximumRequests)
-            {
-                actions.push_back({ V2Action::Kind::SendMessage, L"handover_request", activeEventId_, lockedTargetEndpointId_, {}, L"manual" });
-                ++requestCount_;
-                if (requestCount_ < MaximumRequests) retryDueMs_ = nowMs + RetryMilliseconds;
-                else fallbackDueMs_ = nowMs + RetryMilliseconds;
-            }
-        }
+        auto dueAt = [&](int64_t value) { return nowMs > value || (includeExactDue && nowMs == value); };
+        auto due = [&](std::optional<int64_t> value) { return value && dueAt(*value); };
+        if (state_ != V2CoordinatorState::AwaitingReady || activeEventId_.empty()) return {};
+        if (EventExpired(nowMs)) return Clear(L"peer_unavailable", V2CoordinatorState::Cancelled);
         if (due(fallbackDueMs_))
         {
-            fallbackDueMs_.reset();
-            if (state_ == V2CoordinatorState::AwaitingReady && !activeEventId_.empty())
-            {
-                state_ = V2CoordinatorState::Switching;
-                actions.push_back({ V2Action::Kind::RequestSwitch, {}, activeEventId_, lockedTargetEndpointId_ });
-            }
+            retryDueMs_.reset(); fallbackDueMs_.reset();
+            auto target = FindTarget(lockedTargetEndpointId_);
+            if (!coordinationEnabled_ || !target || target->protocolVersion != 2 || !target->reachable)
+                return Clear(L"peer_unavailable", V2CoordinatorState::Cancelled);
+            state_ = V2CoordinatorState::Switching;
+            return { { V2Action::Kind::RequestSwitch, {}, activeEventId_, lockedTargetEndpointId_ } };
         }
+        if (fallbackDueMs_ && nowMs >= *fallbackDueMs_) return {};
+        if (!due(retryDueMs_) || requestCount_ >= MaximumRequests || !eventStartedMs_) return {};
+
+        std::vector<V2Action> actions{
+            { V2Action::Kind::SendMessage, L"handover_request", activeEventId_, lockedTargetEndpointId_, {}, L"manual" }
+        };
+        ++requestCount_; ++nextRetryOrdinal_;
+        while (nextRetryOrdinal_ < MaximumRequests &&
+            dueAt(*eventStartedMs_ + nextRetryOrdinal_ * RetryMilliseconds)) ++nextRetryOrdinal_;
+        if (requestCount_ < MaximumRequests && nextRetryOrdinal_ < MaximumRequests)
+            retryDueMs_ = *eventStartedMs_ + nextRetryOrdinal_ * RetryMilliseconds;
+        else retryDueMs_.reset();
         return actions;
     }
 
