@@ -8,7 +8,7 @@
 - 生产路径复核：`Controller::AdvanceStateMachine` 每 25 ms 入队，先以 `now-lastSeen > 6000` 失效在线状态，再调用状态机；认证 `status_response` 和正常非探测消息会刷新 `v2PeerLastSeenMs_`。所有 `status_probe` 均由 `ShouldRouteUnboundStatusProbe` 转入独立回复路径，`HandleValidatedDatagram` 中对应分支不可达，因此按协调结论不修改 Controller。
 - 模拟覆盖：0/149/150/151/300/450/599/600/601、首次推进 600/601/625、250 ms 与不规则 410/575、同刻多次推进、`includeExactDue=false` 的 600/601、离线、12000 ms 长暂停/过期及迟到 ready、ready 与兜底两种顺序、完成后迟到确认、配置/目标变化取消、新事件替代、一次 DDC/committed，以及现有公共 v2 状态机向量。
 - 规范边界：`PROTOCOL.md` 明确网络消息 10 秒有效期（恰好 10 秒有效），但没有单独定义本地手动事件在调度长暂停后的寿命。本实现保守复用该 10 秒闭区间：恰好 10000 ms 仍有效，超过后不允许迟到 DDC；未改单端公共语义或共享文件，后续如需不同事件寿命应先走双端协议提案。
-- 验证：修改前的生产状态机临时跨平台回归实际失败（250 ms 漂移导致 600 ms 不兜底、首次 601 ms 补发、离线安全条件未形成固定兜底）；修改后同一生产源转换构建通过固定/漂移/离线/过期/边界/一次提交检查，并通过 ASan/UBSan。公共 JSON 语法通过；完整 `validate.py` 因本机缺少 `jsonschema` 未运行。Linux 无 PowerShell/MSBuild，未运行 Windows 原生测试或 x64 Release。
+- 验证：修改前的生产状态机临时跨平台回归实际失败（250 ms 漂移导致 600 ms 不兜底、首次 601 ms 补发、离线安全条件未形成固定兜底）；修改后同一生产源转换构建通过固定/漂移/离线/过期/边界/一次提交检查，并通过 ASan/UBSan。主控在 Linux 临时目录补齐依赖后，公共协议及 USB 合同验证均通过。Windows 原生结果见下方集成记录。
 - 未执行真实网络、USB、DDC、输入源、唤醒或系统修改。仍需 Windows CI/Windows 开发环境运行完整原生测试和 `Windows/build-windows.ps1` x64 Release。
 
 ## DS-004 / W-039 P2 手动 profile 稳定选择复核
@@ -18,7 +18,7 @@
 - `RequestSwitch` 解析失败时以失败完成状态机并清理 switching；配置重新应用、事件完成或取消时清除绑定。审核补充发现另一 profile 的轻量路由缓存更新可能造成新 endpoint 冲突，因此候选配置发布前先用仍有效的原绑定尝试一次 `cancelled(configuration_changed)`，随后取消本机事件；UDP 不保证送达。若原 profile 已关闭、删除、重绑或配对凭据变化，最终发送安全门拒绝报文，不绕到其他 profile。
 - 后续复审补齐异步顺序：`ManualSwitchSendGate` 为每个手动事件发放线程安全代次令牌，`committed`/`cancelled` 的一次性终结授权会立即使全部旧 handover 令牌失效；发送线程在 DNS 后先通过 `stillValid` 复核配置代次、捕获的原 profile 路由和令牌，再由 `UdpPeer::SendRaw` 的可选 guarded-send 在同一令牌互斥临界区内二次复核并执行实际 `sendto`，消除复核与发送间插入取消的窗口。DNS、签名、配置读取和错误报告不持锁；终结完成即撤销授权，取消、替代和配置重载使旧请求失效。
 - `ManualSwitchProfileBinding` 与发送 gate 的纯逻辑生产决策同时供 Controller 与测试使用，不再只断言状态机 action。模拟回归覆盖同 endpoint A 关 B 开选 B 及反向、重排、两开启冲突、不存在、不完整、事件中修改/关闭/删除/重绑、`target_ready`、600 ms 降级、映射隔离、旧 handover 在冲突前已完成及 DNS 后才完成两种顺序、一次性终结、失败清理以及无重复 DDC/`committed`。测试仅使用模拟配置、时间与状态机；未执行真实网络、USB、DDC、输入源、唤醒或系统修改。
-- 本机为 Linux 且无 PowerShell/MSBuild，完整 Windows 原生测试与 x64 Release 未在本机运行，需 Windows CI/环境补验；真实双机手动切换仍需用户明确授权。
+- 集成验证：独立审核及三轮复审确认 `43c0b67` 的路由失效取消、发送临界区和模拟测试问题已闭环。首次 CI 发现测试引用不可见的 `EqualId`，`54cbd21` 改为精确比较复制的 ID；此单行测试修正未追加独立复审。[PR #115 Windows CI](https://github.com/maizihk/SFlip/actions/runs/50582036804) 在 `23ed9d3` 上通过两次 570 项原生检查、x64 Release、分发包及安装器验证。未执行真实双机切换；已发出的 UDP 报文仍可能丢失或乱序。
 
 ## W-051 双端统一发布 2.4.1（2026-09-17）
 
