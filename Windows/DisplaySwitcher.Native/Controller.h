@@ -50,7 +50,7 @@ namespace DisplaySwitcher::Native
         void StopPeerHealthCheck();
         void HandleDatagram(UdpPeer::Datagram const& datagram);
         void HandleValidatedDatagram(V2Message const& message, std::wstring const& profileId,
-            V2ValidationResult const& validation, uint64_t configurationGeneration);
+            V2ValidationResult const& validation, uint64_t configurationGeneration, uint64_t receivedSideEffectGeneration);
         bool HandleUnboundStatusProbe(V2Message const& message, DatagramSource const& source,
             AppConfig const& config, std::vector<CollaborationProfile> const& candidates,
             uint64_t configurationGeneration, uint64_t sideEffectGeneration);
@@ -94,6 +94,7 @@ namespace DisplaySwitcher::Native
         std::unique_ptr<UsbSwitchCoordinator> usbSwitchCoordinator_;
         UsbObservationGenerationGate usbObservationGeneration_;
         std::unique_ptr<V2StateMachine> v2StateMachine_;
+        ManualSwitchLifetime manualSwitch_;
         V2ReplayCache v2ReplayCache_;
         V2AuthenticationKeyCache v2KeyCache_;
         std::mutex v2OutgoingMutex_;

@@ -160,10 +160,12 @@ namespace DisplaySwitcher::Native
     void Controller::ApplyConfiguration(bool applyAutoStart, bool preserveProbeReplay,
         DdcEnumerationResult const* initialEnumeration)
     {
+        manualSwitch_.RevokeWrites();
         ++configurationGeneration_;
-        v2KeyCache_.Clear();
         ++sideEffectGeneration_;
         sideEffectGate_.Block();
+        manualSwitch_.Reset();
+        v2KeyCache_.Clear();
         trayDdcWrites_.CancelPending();
         {
             std::scoped_lock lock(mediaKeyMutex_);
@@ -276,6 +278,7 @@ namespace DisplaySwitcher::Native
     {
         // Close the gate before stopping components so already queued callbacks and
         // detached hardware work cannot race the transition into the safe state.
+        manualSwitch_.RevokeWrites();
         ++sideEffectGeneration_;
         sideEffectGate_.Block();
         auto safe = Config();
@@ -290,6 +293,7 @@ namespace DisplaySwitcher::Native
     void Controller::BeginUsbLearning()
     {
         if (usbLearningActive_.exchange(true)) return;
+        manualSwitch_.RevokeWrites();
         ++sideEffectGeneration_;
         sideEffectGate_.Block();
         StopPeerHealthCheck();
@@ -435,27 +439,36 @@ namespace DisplaySwitcher::Native
             case V2Action::Kind::RequestWake:
             {
                 if (profileDetectionActive_) break;
-                auto eventId = action.eventId; auto generation = sideEffectGeneration_.load(); std::weak_ptr<Controller> weak = shared_from_this();
-                std::thread([weak, eventId, generation]
+                auto eventId = action.eventId;
+                auto generation = sideEffectGeneration_.load();
+                auto cancellation = manualSwitch_.Token();
+                std::weak_ptr<Controller> weak = shared_from_this();
+                std::thread([weak, eventId, generation, cancellation]
                 {
-                    auto self = weak.lock(); if (!self || self->disposed_ || !self->AllowsSideEffects(generation)) return;
+                    auto self = weak.lock();
+                    if (!self || self->disposed_ || !self->AllowsSideEffects(generation) || cancellation.IsCanceled()) return;
                     auto success = WakeDisplay();
                     if (auto current = weak.lock(); current && !current->disposed_)
-                        current->Enqueue([weak, eventId, success, generation]
+                        current->Enqueue([weak, eventId, success, generation, cancellation]
                         {
                             if (auto value = weak.lock(); value && value->v2StateMachine_ && value->AllowsSideEffects(generation))
-                                value->ApplyV2Actions(value->v2StateMachine_->OnWakeCompleted(NowMilliseconds(), eventId, success));
+                                value->ApplyV2Actions(value->manualSwitch_.CompleteWake(*value->v2StateMachine_,
+                                    cancellation, NowMilliseconds(), eventId, success));
                         });
                 }).detach();
                 break;
             }
             case V2Action::Kind::RequestSwitch:
             {
-                if (profileDetectionActive_) break;
-                auto config = Config();
-                auto profile = std::find_if(config.collaborationProfiles.begin(), config.collaborationProfiles.end(),
-                    [&](auto const& candidate) { return EqualId(candidate.peerEndpointId, action.endpointId); });
-                if (profile != config.collaborationProfiles.end()) SwitchToProfile(profile->id, action.eventId);
+                if (profileDetectionActive_)
+                {
+                    ApplyV2Actions(v2StateMachine_->OnSwitchCompleted(NowMilliseconds(), action.eventId, false));
+                    break;
+                }
+                auto decision = manualSwitch_.Binding().DecideRequestSwitch(
+                    Config(), action.eventId, action.endpointId);
+                if (decision.switchSelectedProfile) SwitchToProfile(decision.profileId, action.eventId);
+                else ApplyV2Actions(v2StateMachine_->OnSwitchCompleted(NowMilliseconds(), action.eventId, false));
                 break;
             }
             case V2Action::Kind::SetPeerReachable:
@@ -473,6 +486,8 @@ namespace DisplaySwitcher::Native
                 break;
             }
         }
+        // Terminal sends above must still be able to use the old binding.
+        manualSwitch_.RetireUnless(v2StateMachine_->Snapshot().activeEventId);
     }
 
     void Controller::AdvanceStateMachine()
@@ -706,10 +721,12 @@ namespace DisplaySwitcher::Native
         auto pairingCode = profile->pairingCode;
         auto localEndpointId = config.localEndpointId;
         auto peerEndpointId = profile->peerEndpointId;
+        if (IsManualHandoverMessage(message.type) && profileDetectionActive_) return;
+        auto receivedSideEffectGeneration = sideEffectGeneration_.load();
         std::weak_ptr<Controller> weak = shared_from_this();
         std::thread([weak, message = std::move(message), profileId = std::move(profileId),
             pairingCode = std::move(pairingCode), localEndpointId = std::move(localEndpointId),
-            peerEndpointId = std::move(peerEndpointId), configurationGeneration]
+            peerEndpointId = std::move(peerEndpointId), configurationGeneration, receivedSideEffectGeneration]
         {
             auto self = weak.lock();
             if (!self || self->disposed_ || self->configurationGeneration_.load() != configurationGeneration) return;
@@ -723,22 +740,27 @@ namespace DisplaySwitcher::Native
             catch (...) { return; }
             if (!validation.accepted) return;
             self->Enqueue([weak, message = std::move(message), profileId = std::move(profileId),
-                validation, configurationGeneration]
+                validation, configurationGeneration, receivedSideEffectGeneration]
             {
                 if (auto value = weak.lock())
-                    value->HandleValidatedDatagram(message, profileId, validation, configurationGeneration);
+                    value->HandleValidatedDatagram(message, profileId, validation, configurationGeneration,
+                        receivedSideEffectGeneration);
             });
         }).detach();
     }
 
     void Controller::HandleValidatedDatagram(V2Message const& message, std::wstring const& profileId,
-        V2ValidationResult const& validated, uint64_t configurationGeneration)
+        V2ValidationResult const& validated, uint64_t configurationGeneration, uint64_t receivedSideEffectGeneration)
     {
         if (disposed_ || configurationGeneration_.load() != configurationGeneration || !v2StateMachine_) return;
+        auto manual = IsManualHandoverMessage(message.type);
+        if (manual && !CanConsumeManualHandover(receivedSideEffectGeneration, sideEffectGeneration_.load(),
+            profileDetectionActive_.load())) return;
         auto config = Config();
         auto profile = config.FindCollaborationProfile(profileId);
         if (!profile || !profile->coordinationEnabled || profile->peerProtocolVersion != 2 ||
-            !EqualId(profile->peerEndpointId, message.sourceEndpointId)) return;
+            !EqualId(profile->peerEndpointId, message.sourceEndpointId) ||
+            (manual && !config.CanCoordinateWithProfile(profileId))) return;
         auto now = NowMilliseconds(); std::vector<V2Action> actions;
         if (message.type == L"status_response")
         {
@@ -768,7 +790,11 @@ namespace DisplaySwitcher::Native
             SetPeerConnectionStatus(UiMessage(L"已和对端（{name}）建立连接", {{L"name", profile->name}}), true);
         }
         if (message.type == L"status_probe") actions = v2StateMachine_->OnStatusProbe(now, message.sourceEndpointId, message.eventId, true);
-        else if (message.type == L"handover_request") actions = v2StateMachine_->OnHandoverRequest(now, message.sourceEndpointId, message.eventId, true, message.intent.value_or(L"manual"));
+        else if (message.type == L"handover_request")
+        {
+            actions = v2StateMachine_->OnHandoverRequest(now, message.sourceEndpointId, message.eventId, true, message.intent.value_or(L"manual"));
+            manualSwitch_.ObserveInboundHandover(actions, message.sourceEndpointId);
+        }
         else if (message.type == L"target_ready") actions = v2StateMachine_->OnTargetReady(now, message.sourceEndpointId, message.eventId, true, message.wakeSucceeded.value_or(false));
         else if (message.type == L"committed") actions = v2StateMachine_->OnCommitted(now, message.sourceEndpointId, message.eventId, true, message.switchSucceeded.value_or(false));
         else if (message.type == L"cancelled") actions = v2StateMachine_->OnCancelled(now, message.sourceEndpointId, message.eventId, true, message.reason.value_or(L"cancelled"));
@@ -861,22 +887,49 @@ namespace DisplaySwitcher::Native
     {
         if (disposed_ || !peer_ || !sideEffectGate_.AllowsSideEffects()) return;
         auto config = Config();
-        auto profile = std::find_if(config.collaborationProfiles.begin(), config.collaborationProfiles.end(), [&](auto const& candidate)
+        CollaborationProfile const* profile{};
+        // USB wake can run off the controller thread and has no manual binding.
+        auto outgoingManual = action.type == L"handover_request" || action.type == L"committed" ||
+            action.type == L"cancelled";
+        if (outgoingManual && !manualSwitch_.Binding().MatchesEvent(action.eventId)) return;
+        auto manualMessage = outgoingManual || action.type == L"target_ready";
+        if (outgoingManual)
         {
-            return candidate.coordinationEnabled && candidate.peerProtocolVersion == 2 && EqualId(candidate.peerEndpointId, action.endpointId);
-        });
-        if (profile == config.collaborationProfiles.end() || EqualId(profile->peerEndpointId, config.localEndpointId) ||
-            std::count_if(config.collaborationProfiles.begin(), config.collaborationProfiles.end(), [&](auto const& candidate)
-            { return candidate.coordinationEnabled && candidate.peerProtocolVersion == 2 && EqualId(candidate.peerEndpointId, action.endpointId); }) != 1) return;
-        if (!IsPeerListening(config.listenPort)) return;
+            profile = manualSwitch_.Binding().Resolve(config, action.eventId, action.endpointId);
+        }
+        else
+        {
+            auto found = std::find_if(config.collaborationProfiles.begin(), config.collaborationProfiles.end(), [&](auto const& candidate)
+            {
+                return candidate.coordinationEnabled && candidate.peerProtocolVersion == 2 && EqualId(candidate.peerEndpointId, action.endpointId);
+            });
+            if (found != config.collaborationProfiles.end() &&
+                std::count_if(config.collaborationProfiles.begin(), config.collaborationProfiles.end(), [&](auto const& candidate)
+                { return candidate.coordinationEnabled && candidate.peerProtocolVersion == 2 && EqualId(candidate.peerEndpointId, action.endpointId); }) == 1)
+                profile = &*found;
+        }
+        if (!profile || EqualId(profile->peerEndpointId, config.localEndpointId) || !IsPeerListening(config.listenPort)) return;
+        std::optional<ManualSwitchSendToken> manualToken;
+        if (manualMessage)
+        {
+            auto terminal = action.type == L"committed" || action.type == L"cancelled";
+            auto token = manualSwitch_.SendGate().Authorize(action.eventId, terminal);
+            if (!token) return;
+            manualToken = std::move(token);
+        }
         auto selectedProfile = *profile;
         auto configurationGeneration = configurationGeneration_.load();
         std::weak_ptr<Controller> weak = shared_from_this();
         std::thread([weak, action, config = std::move(config), profile = std::move(selectedProfile),
-            configurationGeneration]
+            configurationGeneration, manualToken = std::move(manualToken)]
         {
             auto self = weak.lock();
-            if (!self || self->disposed_ || self->configurationGeneration_.load() != configurationGeneration) return;
+            if (!self) return;
+            if (self->disposed_ || self->configurationGeneration_.load() != configurationGeneration)
+            {
+                if (manualToken) self->manualSwitch_.SendGate().Finish(*manualToken);
+                return;
+            }
             auto now = static_cast<int64_t>(UdpPeer::TimestampNow());
             auto cacheKey = action.type + L"|" + action.eventId + L"|" + action.endpointId;
             V2Message message;
@@ -902,15 +955,59 @@ namespace DisplaySwitcher::Native
                     self->v2OutgoingMessages_.emplace(cacheKey, message);
                 }
             }
-            catch (...) { return; }
-            if (self->disposed_ || self->configurationGeneration_.load() != configurationGeneration) return;
-            auto currentConfig = self->Config();
-            auto currentProfile = currentConfig.FindCollaborationProfile(profile.id);
-            if (!currentProfile || !currentProfile->coordinationEnabled ||
-                !EqualId(currentProfile->peerEndpointId, action.endpointId) ||
-                !SamePairingCode(currentProfile->pairingCode, profile.pairingCode)) return;
+            catch (...)
+            {
+                if (manualToken) self->manualSwitch_.SendGate().Finish(*manualToken);
+                return;
+            }
+            if (self->disposed_ || self->configurationGeneration_.load() != configurationGeneration)
+            {
+                if (manualToken) self->manualSwitch_.SendGate().Finish(*manualToken);
+                return;
+            }
+            auto stillValid = [weak, configurationGeneration, profile, endpointId = action.endpointId,
+                requiresUniqueRoute = action.type == L"target_ready", manualToken]
+            {
+                auto current = weak.lock();
+                if (!current || current->disposed_ ||
+                    current->configurationGeneration_.load() != configurationGeneration) return false;
+                auto currentConfig = current->Config();
+                if (current->disposed_ ||
+                    current->configurationGeneration_.load() != configurationGeneration ||
+                    !currentConfig.CanContinueProfileSend(profile, endpointId) ||
+                    (requiresUniqueRoute && !currentConfig.CanCoordinateWithProfile(profile.id))) return false;
+                return !manualToken || current->manualSwitch_.SendGate().IsValid(*manualToken);
+            };
+            UdpPeer::GuardedSend guardedSend;
+            if (manualToken)
+            {
+                guardedSend = [weak, token = *manualToken](UdpPeer::SendOperation const& operation)
+                    -> std::optional<int>
+                {
+                    auto current = weak.lock();
+                    return current ? current->manualSwitch_.SendGate().WithValidToken(token, operation) :
+                        std::nullopt;
+                };
+            }
+            UdpPeer::ErrorCallback sendError;
+            if (manualToken)
+            {
+                sendError = [weak, action, stillValid](std::wstring const& error)
+                {
+                    if (auto current = weak.lock()) current->Enqueue([weak, action, stillValid, error]
+                    {
+                        auto value = weak.lock();
+                        if (!value || !value->v2StateMachine_ ||
+                            !value->v2StateMachine_->AcceptsManualSendError(action) || !stillValid()) return;
+                        value->SetStatus(UiMessage::Verbatim(error));
+                        value->SetPeerConnectionStatus(UiMessage(L"连接错误：{error}", {{L"error", error}}), false);
+                    });
+                };
+            }
             self->peer_->SendRaw(SerializeV2Message(message), profile.peerHost, profile.peerPort,
-                action.type != L"status_probe" && action.type != L"status_response");
+                action.type != L"status_probe" && action.type != L"status_response",
+                stillValid, guardedSend, sendError);
+            if (manualToken) self->manualSwitch_.SendGate().Finish(*manualToken);
         }).detach();
     }
 
@@ -933,17 +1030,6 @@ namespace DisplaySwitcher::Native
             SetPeerConnectionStatus(UiMessage(L"连接信息保存失败"), false);
             return false;
         }
-        {
-            std::scoped_lock lock(configMutex_);
-            config_ = config;
-        }
-
-        if (settingsWindow_)
-        {
-            auto projected = settingsWindow_.as<::winrt::DisplaySwitcher::Native::SettingsWindow>();
-            get_self<::winrt::DisplaySwitcher::Native::implementation::SettingsWindow>(projected)->SynchronizePeerRoutes(config);
-        }
-
         auto completeProfiles = config.EnabledCompleteProfiles();
         std::vector<V2Target> targets;
         for (auto const& profile : completeProfiles)
@@ -954,10 +1040,33 @@ namespace DisplaySwitcher::Native
                 targets.push_back({ profile.peerEndpointId, 2,
                     v2PeerLastSeenMs_.contains(profile.peerEndpointId) });
         auto coordinationEnabled = !targets.empty();
+        auto retiredRoute = IsRetiredPeerRoute(replacedEndpointId, endpointId, targets);
         if (v2StateMachine_)
-            ApplyV2Actions(v2StateMachine_->UpdatePeerRoutesAfterAuthenticatedCacheChange(
-                replacedEndpointId, coordinationEnabled, std::move(targets)));
-        if (!replacedEndpointId.empty() && !EqualId(replacedEndpointId, endpointId))
+        {
+            auto const& binding = manualSwitch_.Binding();
+            if (binding.ShouldCancelBeforePublishing(config))
+            {
+                manualSwitch_.RevokeWrites();
+                SendV2({ V2Action::Kind::SendMessage, L"cancelled", binding.EventId(),
+                    binding.EndpointId(), L"configuration_changed" });
+                manualSwitch_.Pause(v2StateMachine_.get(), NowMilliseconds());
+            }
+            // Revoke the inbound send token before publishing, including when
+            // another route learns our locked endpoint and makes it ambiguous.
+            v2StateMachine_->UpdatePeerRoutesAfterAuthenticatedCacheChange(
+                retiredRoute ? replacedEndpointId : std::wstring{}, coordinationEnabled, std::move(targets));
+            manualSwitch_.RetireUnless(v2StateMachine_->Snapshot().activeEventId);
+        }
+        {
+            std::scoped_lock lock(configMutex_);
+            config_ = config;
+        }
+        if (settingsWindow_)
+        {
+            auto projected = settingsWindow_.as<::winrt::DisplaySwitcher::Native::SettingsWindow>();
+            get_self<::winrt::DisplaySwitcher::Native::implementation::SettingsWindow>(projected)->SynchronizePeerRoutes(config);
+        }
+        if (retiredRoute)
         {
             v2PeerLastSeenMs_.erase(replacedEndpointId);
             std::scoped_lock lock(v2OutgoingMutex_);
@@ -974,7 +1083,7 @@ namespace DisplaySwitcher::Native
     }
     void Controller::SendV2Probe(CollaborationProfile const& profile)
     {
-        if (disposed_ || !peer_ || !sideEffectGate_.AllowsSideEffects()) return;
+        if (disposed_ || profileDetectionActive_ || !peer_ || !sideEffectGate_.AllowsSideEffects()) return;
         auto config = Config();
         auto probeProfiles = config.EnabledStatusProbeProfiles();
         if (!std::any_of(probeProfiles.begin(), probeProfiles.end(), [&](auto const& candidate)
@@ -1021,15 +1130,17 @@ namespace DisplaySwitcher::Native
             return;
         }
         auto name = profile->name;
+        auto cancellation = eventId ? manualSwitch_.Token() : DdcCancellationToken{};
         SetStatus(UiMessage(L"正在切换到 {name}…", {{L"name", name}}));
         auto generation = sideEffectGeneration_.load();
         std::weak_ptr<Controller> weak = shared_from_this();
-        std::thread([weak, config, profileId, name, generation, eventId]
+        std::thread([weak, config, profileId, name, generation, eventId, cancellation]
         {
             auto controller = weak.lock();
-            if (!controller || controller->disposed_ || !controller->AllowsSideEffects(generation)) return;
+            if (!controller || controller->disposed_ || !controller->AllowsSideEffects(generation) || cancellation.IsCanceled()) return;
             auto tracker = controller->displayDiagnostics_;
             auto plan = controller->PrepareInputSourceAction(config);
+            if (cancellation.IsCanceled()) return;
             size_t missing{};
             ActionResult result;
             if (!plan.topologyTrusted) result = { false, plan.error };
@@ -1043,28 +1154,34 @@ namespace DisplaySwitcher::Native
                 {
                     auto actionConfig = plan.config;
                     actionConfig.displays = std::move(selection.mappedDisplays);
-                    tracker->Reconcile(actionConfig.displays);
-                    DdcCancellationSource cancellation;
+                    tracker->Reconcile(actionConfig.displays, cancellation);
                     InputSourceSwitchService service(controller->ddcBackends_.InputSource(),
                         [weak, generation]
                         { if (auto current = weak.lock()) return current->AllowsSideEffects(generation); return false; });
-                    result = service.SwitchDisplaysToMac(actionConfig, cancellation.Begin(),
-                        [tracker](DisplayConfig const& display, bool success, DdcErrorKind error)
+                    result = service.SwitchDisplaysToMac(actionConfig, cancellation,
+                        [tracker, cancellation](DisplayConfig const& display, bool success, DdcErrorKind error)
                         {
                             tracker->Record(display.id, display.nativeMonitorId, display.topologyGeneration,
                                 DiagnosticOperationKind::InputSource,
                                 error == DdcErrorKind::AmbiguousMonitor ? DiagnosticOperationState::Ambiguous :
-                                (success ? DiagnosticOperationState::Success : DiagnosticOperationState::Failed));
+                                (success ? DiagnosticOperationState::Success : DiagnosticOperationState::Failed), cancellation);
                         });
                 }
             }
             if (auto self = weak.lock(); self && !self->disposed_)
-                self->Enqueue([weak, result, name, missing, generation, eventId]
+                self->Enqueue([weak, result, name, missing, generation, eventId, cancellation]
                 {
-                    if (auto value = weak.lock(); value && value->AllowsSideEffects(generation))
+                    if (auto value = weak.lock(); value && !value->disposed_ &&
+                        value->AllowsSideEffects(generation) && !cancellation.IsCanceled())
                     {
-                        if (eventId && value->v2StateMachine_)
-                            value->ApplyV2Actions(value->v2StateMachine_->OnSwitchCompleted(NowMilliseconds(), *eventId, result.success));
+                        if (eventId)
+                        {
+                            if (!value->v2StateMachine_) return;
+                            auto actions = value->manualSwitch_.CompleteSwitch(*value->v2StateMachine_,
+                                cancellation, NowMilliseconds(), *eventId, result.success);
+                            if (actions.empty()) return;
+                            value->ApplyV2Actions(std::move(actions));
+                        }
                         auto text = TraySwitchOutcomeMessage(name, result.error, result.success, missing);
                         value->SetStatus(text);
                         if (!result.success) value->ShowError(::DisplaySwitcher::Native::UiText(L"显示器切换失败"), result.error.empty() ? ::DisplaySwitcher::Native::UiText(L"未知错误") : result.error);
@@ -1079,14 +1196,13 @@ namespace DisplaySwitcher::Native
         auto config = Config(); auto profile = config.FindCollaborationProfile(profileId);
         if (profile && profile->coordinationEnabled && profile->peerProtocolVersion == 2 && IsValidDisplayId(profile->peerEndpointId) && v2StateMachine_)
         {
-            if (EqualId(profile->peerEndpointId, config.localEndpointId) ||
-                std::count_if(config.collaborationProfiles.begin(), config.collaborationProfiles.end(), [&](auto const& candidate)
-                { return candidate.coordinationEnabled && candidate.peerProtocolVersion == 2 && EqualId(candidate.peerEndpointId, profile->peerEndpointId); }) != 1)
+            auto eventId = NewEventId();
+            if (!manualSwitch_.Begin(config, profileId, eventId))
             {
                 SetStatus(UiMessage(L"协同 endpoint 配置有冲突，未执行切换"));
                 return;
             }
-            ApplyV2Actions(v2StateMachine_->OnManualSelect(NowMilliseconds(), profile->peerEndpointId, NewEventId()));
+            ApplyV2Actions(v2StateMachine_->OnManualSelect(NowMilliseconds(), profile->peerEndpointId, eventId));
             return;
         }
         SwitchToProfile(profileId);
@@ -1328,6 +1444,7 @@ namespace DisplaySwitcher::Native
             startupTask_.Invalidate();
             return;
         }
+        manualSwitch_.RevokeWrites();
         ++sideEffectGeneration_;
         trayDdcWrites_.CancelPending();
         ddcBackends_.InvalidateTopology();
@@ -1402,11 +1519,12 @@ namespace DisplaySwitcher::Native
         }
 
         profileDetectionActive_ = true;
-        WriteDiagnostic("profile_detection.started");
-        // Invalidate hardware work that was queued before detection began. The
-        // runtime state machines are rebuilt from the saved configuration when
-        // detection completes, so an old timeout cannot fire after the pause.
+        // Detection can end without reloading the configuration (e.g. timeout).
+        // End the event here without dispatching more sends or hardware actions.
+        manualSwitch_.Pause(v2StateMachine_.get(), NowMilliseconds());
         ++sideEffectGeneration_;
+        v2HealthProbes_.clear();
+        WriteDiagnostic("profile_detection.started");
         StopPeerHealthCheck();
         ApplyProfileDetectionAction(std::move(action));
     }
@@ -1545,7 +1663,8 @@ namespace DisplaySwitcher::Native
                     try
                     {
                         published = PersistSettingsForPublication(config,
-                            [](AppConfig const& candidate) { candidate.Save(); });
+                            [](AppConfig const& candidate) { candidate.Save(); },
+                            [&] { self->manualSwitch_.Reset(); });
                     }
                     catch (...)
                     {
@@ -1727,9 +1846,11 @@ namespace DisplaySwitcher::Native
     void Controller::Dispose()
     {
         if (disposed_.exchange(true)) return;
+        manualSwitch_.RevokeWrites();
         startupTask_.Cancel();
         ++sideEffectGeneration_;
         sideEffectGate_.Block();
+        manualSwitch_.Reset();
         trayDdcWrites_.CancelPending();
         {
             std::scoped_lock lock(mediaKeyMutex_);

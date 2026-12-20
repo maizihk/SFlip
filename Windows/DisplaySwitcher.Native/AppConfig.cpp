@@ -565,6 +565,130 @@ namespace
 
 namespace DisplaySwitcher::Native
 {
+    void ManualSwitchSendGate::Begin(std::wstring const& eventId, std::wstring const& endpointId, bool inbound)
+    {
+        std::scoped_lock lock(mutex_);
+        if (inbound)
+        {
+            // The peer reused the event ID. Drop only old terminal sends for
+            // that peer and event that have not entered the guarded send.
+            std::erase_if(terminalGenerations_, [&](auto const& entry)
+            {
+                return EqualInsensitive(entry.second.eventId, eventId) &&
+                    EqualInsensitive(entry.second.endpointId, endpointId);
+            });
+        }
+        if (++nextGeneration_ == 0) ++nextGeneration_;
+        regularGeneration_ = nextGeneration_;
+        regularEventId_ = eventId;
+        regularEndpointId_ = endpointId;
+    }
+
+    ManualSwitchSendToken ManualSwitchSendGate::Authorize(
+        std::wstring const& eventId, bool terminal)
+    {
+        std::scoped_lock lock(mutex_);
+        if (regularGeneration_ == 0 || !EqualInsensitive(regularEventId_, eventId)) return {};
+        if (!terminal) return { regularGeneration_, regularEventId_, false };
+        if (++nextGeneration_ == 0) ++nextGeneration_;
+        auto token = ManualSwitchSendToken{ nextGeneration_, regularEventId_, true };
+        terminalGenerations_.emplace(token.generation, TerminalRoute{ regularEventId_, regularEndpointId_ });
+        regularGeneration_ = 0;
+        regularEventId_.clear();
+        regularEndpointId_.clear();
+        return token;
+    }
+
+    bool ManualSwitchSendGate::IsValid(ManualSwitchSendToken const& token) const
+    {
+        if (!token) return false;
+        std::scoped_lock lock(mutex_);
+        if (token.terminal) return terminalGenerations_.contains(token.generation);
+        return token.generation == regularGeneration_ &&
+            EqualInsensitive(token.eventId, regularEventId_);
+    }
+
+    std::optional<int> ManualSwitchSendGate::WithValidToken(
+        ManualSwitchSendToken const& token, std::function<int()> const& operation)
+    {
+        if (!token || !operation) return std::nullopt;
+        std::scoped_lock lock(mutex_);
+        auto valid = token.terminal ? terminalGenerations_.contains(token.generation) :
+            (token.generation == regularGeneration_ &&
+                EqualInsensitive(token.eventId, regularEventId_));
+        if (!valid) return std::nullopt;
+        return operation();
+    }
+
+    void ManualSwitchSendGate::Finish(ManualSwitchSendToken const& token)
+    {
+        if (!token.terminal) return;
+        std::scoped_lock lock(mutex_);
+        terminalGenerations_.erase(token.generation);
+    }
+
+    void ManualSwitchSendGate::CancelRegular(std::wstring const& eventId)
+    {
+        std::scoped_lock lock(mutex_);
+        if (!EqualInsensitive(regularEventId_, eventId)) return;
+        regularGeneration_ = 0;
+        regularEventId_.clear();
+        regularEndpointId_.clear();
+    }
+
+    void ManualSwitchSendGate::Reset()
+    {
+        std::scoped_lock lock(mutex_);
+        regularGeneration_ = 0;
+        regularEventId_.clear();
+        regularEndpointId_.clear();
+        terminalGenerations_.clear();
+    }
+
+    bool ManualSwitchProfileBinding::Bind(AppConfig const& config,
+        std::wstring const& profileId, std::wstring const& eventId)
+    {
+        auto profile = config.FindCollaborationProfile(profileId);
+        if (eventId.empty() || !profile || !config.CanCoordinateWithProfile(profileId)) return false;
+        profileId_ = profile->id;
+        eventId_ = eventId;
+        endpointId_ = profile->peerEndpointId;
+        return true;
+    }
+
+    CollaborationProfile const* ManualSwitchProfileBinding::Resolve(AppConfig const& config,
+        std::wstring const& eventId, std::wstring const& endpointId) const
+    {
+        if (!MatchesEvent(eventId) || !EqualInsensitive(endpointId_, endpointId) ||
+            !config.CanCoordinateWithProfile(profileId_)) return nullptr;
+        auto profile = config.FindCollaborationProfile(profileId_);
+        return profile && EqualInsensitive(profile->peerEndpointId, endpointId_) ? profile : nullptr;
+    }
+
+    ManualSwitchRequestDecision ManualSwitchProfileBinding::DecideRequestSwitch(
+        AppConfig const& config, std::wstring const& eventId, std::wstring const& endpointId) const
+    {
+        auto profile = Resolve(config, eventId, endpointId);
+        return profile ? ManualSwitchRequestDecision{ true, profile->id } : ManualSwitchRequestDecision{};
+    }
+
+    bool ManualSwitchProfileBinding::ShouldCancelBeforePublishing(AppConfig const& candidate) const
+    {
+        return !eventId_.empty() && !Resolve(candidate, eventId_, endpointId_);
+    }
+
+    bool ManualSwitchProfileBinding::MatchesEvent(std::wstring const& eventId) const noexcept
+    {
+        return !eventId_.empty() && EqualInsensitive(eventId_, eventId);
+    }
+
+    void ManualSwitchProfileBinding::Clear() noexcept
+    {
+        profileId_.clear();
+        eventId_.clear();
+        endpointId_.clear();
+    }
+
     bool AppConfig::HasUsbDeviceConfiguration() const noexcept
     {
         return !displayConfigurationSafeMode && !usbSwitch.deviceLocalReference.empty() &&
@@ -621,6 +745,18 @@ namespace DisplaySwitcher::Native
                 return candidate.coordinationEnabled &&
                     EqualInsensitive(candidate.peerEndpointId, profile->peerEndpointId);
             }) == 1;
+    }
+
+    bool AppConfig::CanContinueProfileSend(CollaborationProfile const& captured,
+        std::wstring const& endpointId) const
+    {
+        // Initial routing already enforced endpoint uniqueness. This final async
+        // gate only permits the exact captured profile while its route is unchanged.
+        auto current = FindCollaborationProfile(captured.id);
+        if (!current || !current->coordinationEnabled || current->peerProtocolVersion != 2 ||
+            !EqualInsensitive(current->peerEndpointId, endpointId)) return false;
+        try { return NormalizeNfc(current->pairingCode) == NormalizeNfc(captured.pairingCode); }
+        catch (...) { return false; }
     }
 
     PeerRouteCacheUpdate AppConfig::UpdateAuthenticatedPeerRoute(

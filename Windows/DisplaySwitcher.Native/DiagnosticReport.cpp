@@ -230,7 +230,8 @@ namespace DisplaySwitcher::Native
         return Resolve(displays_, stableId);
     }
 
-    void DisplayOperationTracker::Reconcile(std::vector<DisplayConfig> const& displays)
+    void DisplayOperationTracker::Reconcile(std::vector<DisplayConfig> const& displays,
+        DdcCancellationToken const& cancellation)
     {
         std::scoped_lock lock(mutex_);
         std::map<std::wstring, Entry> next;
@@ -244,16 +245,19 @@ namespace DisplaySwitcher::Native
                 entry = existing->second;
             next.emplace(display.id, std::move(entry));
         }
-        entries_ = std::move(next);
+        // Check under the same lock as publication: a stale worker cannot
+        // replace a newer event's table after that event has acquired the lock.
+        if (!cancellation.IsCanceled()) entries_ = std::move(next);
     }
 
     void DisplayOperationTracker::Record(std::wstring const& displayId, std::wstring const& bindingId,
-        uint64_t topologyGeneration, DiagnosticOperationKind kind, DiagnosticOperationState state)
+        uint64_t topologyGeneration, DiagnosticOperationKind kind, DiagnosticOperationState state,
+        DdcCancellationToken const& cancellation)
     {
         std::scoped_lock lock(mutex_);
         auto found = entries_.find(displayId);
         if (found == entries_.end() || !EqualId(found->second.bindingId, bindingId) ||
-            found->second.topologyGeneration != topologyGeneration) return;
+            found->second.topologyGeneration != topologyGeneration || cancellation.IsCanceled()) return;
         found->second.kind = kind;
         found->second.state = state;
     }

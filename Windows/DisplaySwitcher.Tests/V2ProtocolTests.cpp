@@ -270,6 +270,135 @@ int RunV2ProtocolVectorTests()
         if (machine.Snapshot().state != V2CoordinatorState::Completed)
             fail(L"overlapping_requests", L"incoming event must still complete");
     }
+    {
+        auto const local = L"11111111-1111-4111-8111-111111111111";
+        auto const peer = L"22222222-2222-4222-8222-222222222222";
+        auto const firstEvent = L"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        auto const secondEvent = L"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        auto makeMachine = [&]
+        {
+            return V2StateMachine({ local, true, V2CoordinatorState::Idle, {}, {}, { { peer, 2, true } } });
+        };
+        auto count = [](std::vector<V2Action> const& actions, V2Action::Kind kind)
+        {
+            return static_cast<int>(std::count_if(actions.begin(), actions.end(),
+                [&](auto const& action) { return action.kind == kind; }));
+        };
+
+        auto regular = makeMachine();
+        auto started = regular.OnManualSelect(0, peer, firstEvent);
+        if (count(started, V2Action::Kind::SendMessage) != 1 || !regular.Advance(149).empty())
+            fail(L"handover_deadline_regular", L"the initial request or pre-150 boundary differs");
+        for (auto now : { 150, 300, 450 })
+        {
+            auto actions = regular.Advance(now);
+            if (count(actions, V2Action::Kind::SendMessage) != 1)
+                fail(L"handover_deadline_regular", L"a fixed retry slot did not send exactly once");
+        }
+        if (!regular.Advance(599).empty())
+            fail(L"handover_deadline_regular", L"fallback ran before 600 ms");
+        auto regularFallback = regular.Advance(600);
+        if (count(regularFallback, V2Action::Kind::RequestSwitch) != 1 || !regular.Advance(601).empty())
+            fail(L"handover_deadline_regular", L"fallback did not run exactly once at 600 ms");
+
+        auto afterBoundary = makeMachine();
+        afterBoundary.OnManualSelect(0, peer, firstEvent);
+        if (count(afterBoundary.Advance(151), V2Action::Kind::SendMessage) != 1)
+            fail(L"handover_deadline_151", L"a retry just after 150 ms was lost");
+
+        auto delayed = makeMachine();
+        delayed.OnManualSelect(0, peer, firstEvent);
+        auto delayed250 = delayed.Advance(250);
+        if (count(delayed250, V2Action::Kind::SendMessage) != 1 || !delayed.Advance(250).empty())
+            fail(L"handover_deadline_delayed", L"a delayed tick concentrated retry sends");
+        for (auto now : { 410, 575 })
+            if (count(delayed.Advance(now), V2Action::Kind::SendMessage) != 1)
+                fail(L"handover_deadline_delayed", L"an irregular tick did not send at most one retry");
+        if (count(delayed.Advance(600), V2Action::Kind::RequestSwitch) != 1)
+            fail(L"handover_deadline_delayed", L"execution drift moved the fixed 600 ms fallback");
+
+        for (auto now : { 600, 601, 625 })
+        {
+            auto firstTickLate = makeMachine();
+            firstTickLate.OnManualSelect(0, peer, firstEvent);
+            auto actions = firstTickLate.Advance(now);
+            if (actions.size() != 1 || actions[0].kind != V2Action::Kind::RequestSwitch)
+                fail(L"handover_deadline_first_tick", L"the first tick at or after 600 ms replayed retries");
+        }
+
+        auto offline = makeMachine();
+        offline.OnManualSelect(0, peer, firstEvent);
+        offline.Advance(150); offline.Advance(300); offline.Advance(450);
+        offline.SetTargetReachable(peer, false);
+        auto offlineFallback = offline.Advance(600);
+        if (count(offlineFallback, V2Action::Kind::RequestSwitch) != 0 ||
+            offline.Snapshot().state != V2CoordinatorState::Cancelled)
+            fail(L"handover_deadline_offline", L"an offline target received a late fallback switch");
+
+        auto expired = makeMachine();
+        expired.OnManualSelect(0, peer, firstEvent);
+        auto expiredActions = expired.Advance(12000);
+        if (count(expiredActions, V2Action::Kind::RequestSwitch) != 0 ||
+            expired.Snapshot().state != V2CoordinatorState::Cancelled)
+            fail(L"handover_deadline_expired", L"an event beyond the 10-second validity window switched late");
+        auto expiredReady = makeMachine();
+        expiredReady.OnManualSelect(0, peer, firstEvent);
+        auto expiredReadyActions = expiredReady.OnTargetReady(12000, peer, firstEvent, true, true);
+        if (count(expiredReadyActions, V2Action::Kind::RequestSwitch) != 0 ||
+            expiredReady.Snapshot().state != V2CoordinatorState::Cancelled)
+            fail(L"handover_deadline_expired_ready", L"a late ready bypassed the event validity check");
+
+        auto exclusiveBoundary = makeMachine();
+        exclusiveBoundary.OnManualSelect(0, peer, firstEvent);
+        auto exactExclusive = exclusiveBoundary.Advance(600, false);
+        auto afterExclusive = exclusiveBoundary.Advance(601, false);
+        if (!exactExclusive.empty() || afterExclusive.size() != 1 ||
+            afterExclusive[0].kind != V2Action::Kind::RequestSwitch)
+            fail(L"handover_deadline_exclusive_boundary", L"exclusive 600 ms evaluation retried or lost the later fallback");
+
+        auto readyFirst = makeMachine();
+        readyFirst.OnManualSelect(0, peer, firstEvent);
+        auto readyAction = readyFirst.OnTargetReady(600, peer, firstEvent, true, true);
+        auto readyThenFallback = readyFirst.Advance(600);
+        if (count(readyAction, V2Action::Kind::RequestSwitch) != 1 || !readyThenFallback.empty())
+            fail(L"handover_deadline_ready_race", L"ready followed by fallback requested more than one switch");
+        auto fallbackFirst = makeMachine();
+        fallbackFirst.OnManualSelect(0, peer, firstEvent);
+        auto fallbackAction = fallbackFirst.Advance(600);
+        auto lateReady = fallbackFirst.OnTargetReady(600, peer, firstEvent, true, true);
+        if (count(fallbackAction, V2Action::Kind::RequestSwitch) != 1 ||
+            count(lateReady, V2Action::Kind::RequestSwitch) != 0)
+            fail(L"handover_deadline_ready_race", L"fallback followed by ready requested more than one switch");
+
+        auto completed = makeMachine();
+        completed.OnManualSelect(0, peer, firstEvent);
+        completed.Advance(600);
+        auto committed = completed.OnSwitchCompleted(601, firstEvent, true);
+        auto repeatedCompletion = completed.OnSwitchCompleted(602, firstEvent, true);
+        auto confirmationAfterCompletion = completed.OnTargetReady(603, peer, firstEvent, true, true);
+        if (count(committed, V2Action::Kind::SendMessage) != 1 || !repeatedCompletion.empty() ||
+            count(confirmationAfterCompletion, V2Action::Kind::RequestSwitch) != 0)
+            fail(L"handover_deadline_commit_once", L"completion emitted more than one logical committed or accepted late ready");
+
+        auto configured = makeMachine();
+        configured.OnManualSelect(0, peer, firstEvent);
+        configured.OnConfigurationChanged(100);
+        if (!configured.Advance(600).empty())
+            fail(L"handover_deadline_configuration", L"configuration cancellation left a fallback active");
+        auto targetChanged = makeMachine();
+        targetChanged.OnManualSelect(0, peer, firstEvent);
+        targetChanged.UpdatePeerRoutesAfterAuthenticatedCacheChange(peer, false, {});
+        if (!targetChanged.Advance(600).empty())
+            fail(L"handover_deadline_target", L"target replacement left a fallback active");
+
+        auto replaced = makeMachine();
+        replaced.OnManualSelect(0, peer, firstEvent);
+        replaced.OnManualSelect(100, peer, secondEvent);
+        if (!replaced.Advance(249).empty() || count(replaced.Advance(250), V2Action::Kind::SendMessage) != 1 ||
+            count(replaced.Advance(600), V2Action::Kind::RequestSwitch) != 0 ||
+            count(replaced.Advance(700), V2Action::Kind::RequestSwitch) != 1)
+            fail(L"handover_deadline_replacement", L"a replacement event inherited the prior retry or fallback baseline");
+    }
     if (!failures) std::wcout << L"DS-005 passed 1 normalization vector, 4 authentication vectors, " << messageCount
         << L" message vectors and " << stateCount << L" state-machine vectors\n";
     return failures;

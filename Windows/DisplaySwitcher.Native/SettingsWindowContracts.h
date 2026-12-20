@@ -129,9 +129,11 @@ namespace DisplaySwitcher::Native
     }
 
     inline AppConfig PersistSettingsForPublication(AppConfig config,
-        std::function<void(AppConfig const&)> const& persist)
+        std::function<void(AppConfig const&)> const& persist,
+        std::function<void()> const& beforePublication = {})
     {
         persist(config);
+        if (beforePublication) beforePublication();
         return SettingsAfterSuccessfulSave(std::move(config));
     }
 

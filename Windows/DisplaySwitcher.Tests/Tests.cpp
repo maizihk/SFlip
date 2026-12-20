@@ -24,6 +24,7 @@
 #include "StartupTaskTests.h"
 #include <array>
 #include <iostream>
+#include <semaphore>
 
 using namespace DisplaySwitcher::Native;
 using namespace winrt::Windows::Data::Json;
@@ -535,6 +536,7 @@ namespace
         std::set<std::wstring> writeFailures;
         std::map<std::wstring, int> transientWriteFailures;
         std::vector<std::pair<std::wstring, int>> writes;
+        std::function<void()> beforeWrite;
         std::function<void()> onWrite;
         bool invalidateOnTransientFailure{};
         std::atomic<uint64_t> topologyGeneration{ 1 };
@@ -552,8 +554,13 @@ namespace
             DdcCancellationToken const& cancellation) override
         {
             auto generation = TopologyGeneration();
-            writes.emplace_back(monitorId, value);
-            if (onWrite) onWrite();
+            if (beforeWrite) beforeWrite();
+            if (!TryStartInputSourceWrite(cancellation, [&]
+                {
+                    writes.emplace_back(monitorId, value);
+                    if (onWrite) onWrite();
+                    return true;
+                }).has_value()) return { false, DdcErrorKind::Canceled, L"已取消" };
             if (cancellation.IsCanceled()) return { false, DdcErrorKind::Canceled, L"已取消" };
             auto transient = transientWriteFailures.find(monitorId);
             if (transient != transientWriteFailures.end() && transient->second-- > 0)
@@ -762,6 +769,500 @@ namespace
             L"C-003: 配置重排后映射必须仍按 UUID 关联");
         Check(loaded.ReadonlyEnabledProfiles().size() == 2,
             L"C-006/U-003: 多个配置可同时开启且不得暗中选择列表第一项");
+    }
+
+    void TestManualSwitchRevocation()
+    {
+        auto config = ConfigWithDisplays(2);
+        auto endpointA = GenerateIdentifier();
+        auto endpointB = GenerateIdentifier();
+        auto& a = config.collaborationProfiles.front();
+        a.coordinationEnabled = true;
+        a.peerProtocolVersion = 2;
+        a.peerEndpointId = endpointA;
+        auto profileA = a.id;
+        auto b = a;
+        b.id = GenerateIdentifier();
+        b.peerEndpointId = endpointB;
+        config.collaborationProfiles.push_back(b);
+        auto c = b;
+        c.id = GenerateIdentifier();
+        c.peerEndpointId = GenerateIdentifier();
+        config.collaborationProfiles.push_back(c);
+        auto eventA = GenerateIdentifier();
+        auto eventB = GenerateIdentifier();
+        auto makeMachine = [&]
+        {
+            return V2StateMachine({ config.localEndpointId, true, V2CoordinatorState::Idle,
+                {}, {}, { { endpointA, 2, true }, { endpointB, 2, true }, { c.peerEndpointId, 2, true } } });
+        };
+
+        {
+            ManualSwitchLifetime lifetime;
+            auto machine = makeMachine();
+            uint64_t generation = 1;
+            auto received = generation;
+            auto consumeAuthenticated = [&](bool detecting)
+            {
+                if (CanConsumeManualHandover(received, generation, detecting))
+                    lifetime.ObserveInboundHandover(machine.OnHandoverRequest(200, endpointA, eventA, true, L"manual"), endpointA);
+            };
+            Check(!CanConsumeManualHandover(received, generation, true), L"PR #115: 检测期间拒绝手动报文");
+            lifetime.Pause(&machine, 50);
+            ++generation;
+            lifetime.Begin(config, b.id, eventB);
+            machine.OnManualSelect(100, endpointB, eventB);
+            auto tokenB = lifetime.Token();
+            consumeAuthenticated(false);
+            Check(!tokenB.IsCanceled() && machine.Snapshot().activeEventId == eventB,
+                L"PR #115: 检测超时后迟到的认证回调不能接管 B");
+            received = generation;
+            consumeAuthenticated(false);
+            Check(tokenB.IsCanceled() && machine.Snapshot().activeEventId == eventA,
+                L"PR #115: 当前代次的已认证入站请求仍能接管");
+        }
+        {
+            ManualSwitchLifetime lifetime;
+            auto machine = makeMachine();
+            lifetime.ObserveInboundHandover(machine.OnHandoverRequest(0, endpointA, eventA, true, L"manual"), endpointA);
+            auto wakeA = lifetime.Token();
+            lifetime.ObserveInboundHandover(machine.OnHandoverRequest(10, endpointB, eventA, true, L"manual"), endpointB);
+            auto wakeB = lifetime.Token();
+            Check(lifetime.CompleteWake(machine, wakeA, 20, eventA, true).empty(),
+                L"PR #115: 不同端点复用 ID 时，A 的迟到唤醒完成不能替 B 回复");
+            auto ready = lifetime.CompleteWake(machine, wakeB, 30, eventA, true);
+            Check(ready.size() == 1 && ready.front().endpointId == endpointB,
+                L"PR #115: B 的有效唤醒完成才产生 target_ready");
+            auto send = lifetime.SendGate().Authorize(eventA, false);
+            auto candidate = config;
+            candidate.UpdateAuthenticatedPeerRoute(profileA, endpointB);
+            std::vector<V2Target> targets;
+            for (auto const& profile : candidate.EnabledCompleteProfiles())
+                targets.push_back({ profile.peerEndpointId, 2, true });
+            auto hasTargets = !targets.empty();
+            auto actions = machine.UpdatePeerRoutesAfterAuthenticatedCacheChange(endpointA, hasTargets, std::move(targets));
+            lifetime.RetireUnless(machine.Snapshot().activeEventId);
+            bool sent{};
+            lifetime.SendGate().WithValidToken(send, [&] { sent = true; return 1; });
+            Check(send && hasTargets && candidate.CanContinueProfileSend(b, endpointB) &&
+                !candidate.CanCoordinateWithProfile(b.id) && actions.size() == 1 &&
+                actions.front().kind == V2Action::Kind::ClearEvent && wakeB.IsCanceled() && !sent,
+                L"PR #115: A 学到 B 的端点后，在配置发布前撤销 B 等待发送的 target_ready");
+        }
+        {
+            ManualSwitchLifetime lifetime;
+            DisplayOperationTracker tracker;
+            auto const& displayB = config.displays.back();
+            lifetime.Begin(config, profileA, eventA);
+            auto tokenA = lifetime.Token();
+            lifetime.Begin(config, b.id, eventB);
+            auto tokenB = lifetime.Token();
+            tracker.Reconcile({ displayB }, tokenB);
+            tracker.Record(displayB.id, displayB.nativeMonitorId, displayB.topologyGeneration,
+                DiagnosticOperationKind::InputSource, DiagnosticOperationState::Success, tokenB);
+            // A resumes after B's publication, first with an overlapping result
+            // and then with an older plan that excludes B's display.
+            tracker.Record(displayB.id, displayB.nativeMonitorId, displayB.topologyGeneration,
+                DiagnosticOperationKind::InputSource, DiagnosticOperationState::Failed, tokenA);
+            auto afterRecord = tracker.Snapshot({ displayB });
+            tracker.Reconcile({ config.displays.front() }, tokenA);
+            auto afterReconcile = tracker.Snapshot({ displayB });
+            Check(afterRecord.front().lastState == DiagnosticOperationState::Success &&
+                afterReconcile.front().lastKind == DiagnosticOperationKind::InputSource &&
+                afterReconcile.front().lastState == DiagnosticOperationState::Success,
+                L"PR #115: 已撤销任务不能覆盖诊断结果或清除较新任务的诊断记录");
+        }
+
+        // Deterministically pause before planning, at the first write boundary,
+        // inside an admitted call, and at the retry's own write boundary.
+        enum class Pause { Plan, FirstWrite, InFlight, Retry };
+        for (auto pause : { Pause::Plan, Pause::FirstWrite, Pause::InFlight, Pause::Retry })
+        {
+            ManualSwitchLifetime lifetime;
+            auto machine = makeMachine();
+            Check(lifetime.Begin(config, profileA, eventA), L"PR #115: A 建立事件生命周期");
+            machine.OnManualSelect(0, endpointA, eventA);
+            if (pause == Pause::Retry) machine.Advance(600);
+            else machine.OnTargetReady(100, endpointA, eventA, true, true);
+            auto token = lifetime.Token();
+            FakeInputSourceTransport transport;
+            std::binary_semaphore reached{ 0 }, resume{ 0 };
+            std::mutex nativeSerial;
+            std::unique_lock heldSerial(nativeSerial);
+            auto wait = [&] { reached.release(); resume.acquire(); };
+            int attempts{};
+            if (pause == Pause::Retry)
+                transport.transientWriteFailures[config.displays.front().nativeMonitorId] = 1;
+            transport.beforeWrite = [&]
+            {
+                ++attempts;
+                if (pause == Pause::FirstWrite && attempts == 1)
+                {
+                    reached.release();
+                    std::scoped_lock lock(nativeSerial);
+                }
+                if (pause == Pause::Retry && attempts == 2) wait();
+            };
+            transport.onWrite = [&] { if (pause == Pause::InFlight && attempts == 1) wait(); };
+            ActionResult result;
+            std::thread worker([&]
+            {
+                if (pause == Pause::Plan) wait();
+                result = InputSourceSwitchService(&transport).SwitchDisplaysToMac(config, token);
+            });
+            auto paused = reached.try_acquire_for(std::chrono::seconds(5));
+            if (pause == Pause::Plan) lifetime.Reset();
+            else if (pause == Pause::FirstWrite)
+            {
+                machine.OnCancelled(601, endpointA, eventA, true, L"user_cancelled");
+                lifetime.RetireUnless(machine.Snapshot().activeEventId);
+            }
+            else if (pause == Pause::InFlight)
+            {
+                lifetime.Begin(config, b.id, eventB);
+                machine.OnManualSelect(601, endpointB, eventB);
+            }
+            else
+            {
+                auto changed = config;
+                changed.FindCollaborationProfile(b.id)->peerEndpointId = endpointA;
+                Check(lifetime.Binding().ShouldCancelBeforePublishing(changed), L"PR #115: 路由冲突触发旧事件撤销");
+                lifetime.RevokeWrites();
+                auto terminal = lifetime.SendGate().Authorize(eventA, true);
+                machine.OnConfigurationChanged(601);
+                lifetime.RetireUnless(machine.Snapshot().activeEventId);
+                Check(lifetime.SendGate().IsValid(terminal), L"PR #115: 撤销写入保留已授权终结报文");
+            }
+            heldSerial.unlock();
+            resume.release();
+            worker.join();
+            auto expectedWrites = pause == Pause::InFlight || pause == Pause::Retry ? size_t{ 1 } : size_t{ 0 };
+            Check(paused && !result.success && transport.writes.size() == expectedWrites && token.IsCanceled() &&
+                lifetime.CompleteSwitch(machine, token, 602, eventA, true).empty(),
+                L"PR #115: 撤销阻止首写/重试/下一屏与旧完成，已进入的写不回滚");
+        }
+
+        for (auto const& incomingId : { eventB, eventA })
+        {
+            ManualSwitchLifetime lifetime;
+            auto machine = makeMachine();
+            lifetime.Begin(config, profileA, eventA);
+            machine.OnManualSelect(0, endpointA, eventA);
+            machine.OnTargetReady(100, endpointA, eventA, true, true);
+            auto token = lifetime.Token();
+            auto send = lifetime.SendGate().Authorize(eventA, false);
+            auto changed = config;
+            changed.FindCollaborationProfile(b.id)->peerEndpointId = GenerateIdentifier();
+            Check(!lifetime.Binding().ShouldCancelBeforePublishing(changed), L"PR #115: 无关路由不撤销 A");
+            lifetime.ObserveInboundHandover(machine.OnHandoverRequest(101, endpointB, incomingId, false, L"manual"), endpointB);
+            Check(!token.IsCanceled() && lifetime.SendGate().IsValid(send), L"PR #115: 拒绝的入站请求不撤销 A");
+            lifetime.ObserveInboundHandover(machine.OnHandoverRequest(102, endpointB, incomingId, true, L"manual"), endpointB);
+            changed.FindCollaborationProfile(profileA)->peerEndpointId = GenerateIdentifier();
+            auto routeWouldCancel = lifetime.Binding().ShouldCancelBeforePublishing(changed);
+            machine.UpdatePeerRoutesAfterAuthenticatedCacheChange(endpointA, true, { { endpointB, 2, true } });
+            Check(token.IsCanceled() && !lifetime.SendGate().IsValid(send) && !routeWouldCancel &&
+                lifetime.CompleteSwitch(machine, token, 103, eventA, true).empty() &&
+                machine.Snapshot().activeEventId == incomingId &&
+                machine.OnWakeCompleted(104, incomingId, true).size() == 1,
+                L"PR #115: B 接管立即撤销 A；A 的旧完成、发送与路由变化不影响 B");
+        }
+
+        {
+            ManualSwitchLifetime lifetime;
+            auto machine = makeMachine();
+            lifetime.Begin(config, profileA, eventA);
+            auto initial = machine.OnManualSelect(0, endpointA, eventA);
+            auto request = initial.back();
+            Check(machine.OnWakeCompleted(5, eventA, true).empty(),
+                L"PR #115: 出站等待确认时忽略迟到的本地唤醒完成");
+            auto oldSend = lifetime.SendGate().Authorize(eventA, false);
+            auto consumeError = [&]
+            {
+                return machine.AcceptsManualSendError(request) && lifetime.SendGate().IsValid(oldSend);
+            };
+            Check(consumeError(), L"PR #115: 当前出站请求仍可发布发送错误");
+            auto strayCommit = machine.OnCommitted(9, endpointA, eventA, true, true);
+            Check(strayCommit.size() == 1 && strayCommit.front().kind == V2Action::Kind::IgnoreMessage &&
+                machine.Snapshot().activeEventId == eventA, L"PR #115: 同端同 ID 的 committed 不能清除出站事件");
+            lifetime.ObserveInboundHandover(machine.OnHandoverRequest(10, endpointA, eventA, true, L"manual"), endpointA);
+            auto lateReady = machine.OnTargetReady(20, endpointA, eventA, true, true);
+            Check(lateReady.size() == 1 && lateReady.front().kind == V2Action::Kind::IgnoreMessage &&
+                !consumeError() && machine.Advance(600).empty(),
+                L"PR #115: 同端同 ID 入站等待唤醒时忽略旧确认、重发及已排队的发送错误");
+            auto ready = machine.OnWakeCompleted(601, eventA, true);
+            auto inboundSend = lifetime.SendGate().Authorize(eventA, false);
+            Check(ready.size() == 1 && machine.AcceptsManualSendError(ready.front()) &&
+                lifetime.SendGate().IsValid(inboundSend), L"PR #115: 入站事件仍可正常回复 target_ready");
+            auto committedMachine = machine;
+            auto inboundCommit = committedMachine.OnCommitted(602, endpointA, eventA, true, true);
+            Check(inboundCommit.size() == 1 && inboundCommit.front().kind == V2Action::Kind::ClearEvent &&
+                committedMachine.Snapshot().state == V2CoordinatorState::Completed,
+                L"PR #115: 合法入站 committed 仍可完成，先前被忽略的出站报文不占用去重键");
+            lifetime.Pause(&machine, 602);
+            Check(machine.Snapshot().activeEventId.empty() && !lifetime.SendGate().IsValid(inboundSend) &&
+                !ready.empty() && !machine.AcceptsManualSendError(ready.front()),
+                L"PR #115: 检测暂停撤销旧入站发送与错误回调");
+        }
+        {
+            ManualSwitchLifetime lifetime;
+            auto machine = makeMachine();
+            lifetime.Begin(config, profileA, eventA);
+            auto token = lifetime.Token();
+            auto send = lifetime.SendGate().Authorize(eventA, false);
+            machine.OnManualSelect(0, endpointA, eventA);
+            machine.OnTargetReady(100, endpointA, eventA, true, true);
+            lifetime.Pause(&machine, 101);
+            Check(token.IsCanceled() && !lifetime.SendGate().IsValid(send) &&
+                machine.Snapshot().activeEventId.empty() && machine.Advance(600).empty() &&
+                lifetime.CompleteSwitch(machine, token, 601, eventA, true).empty(),
+                L"PR #115: 检测超时无需重载；暂停已撤销 Switching、重发和迟到完成");
+        }
+        {
+            ManualSwitchLifetime lifetime;
+            lifetime.Begin(config, profileA, eventA);
+            auto token = lifetime.Token();
+            auto send = lifetime.SendGate().Authorize(eventA, false);
+            auto disabled = config;
+            disabled.FindCollaborationProfile(profileA)->coordinationEnabled = false;
+            auto persisted = false;
+            auto published = PersistSettingsForPublication(disabled, [&](AppConfig const& candidate)
+            {
+                persisted = !candidate.FindCollaborationProfile(profileA)->coordinationEnabled;
+                Check(!token.IsCanceled(), L"PR #115: 保存成功前不发布候选配置");
+            }, [&]
+            {
+                Check(persisted, L"PR #115: 先持久化，再撤销旧事件");
+                lifetime.Reset();
+            });
+            FakeInputSourceTransport transport;
+            InputSourceSwitchService(&transport).SwitchDisplaysToMac(config, token);
+            Check(!published.FindCollaborationProfile(profileA)->coordinationEnabled && transport.writes.empty() &&
+                !lifetime.SendGate().IsValid(send), L"PR #115: 返回可发布设置之前已阻断旧工作");
+        }
+        {
+            auto machine = makeMachine();
+            auto request = machine.OnManualSelect(0, endpointB, eventB).back();
+            // Disabled A used to cache B's endpoint. Its new route does not own
+            // that endpoint's heartbeat or the original signed retry message.
+            std::vector<V2Target> targets{ { endpointB, 2, true } };
+            auto retired = IsRetiredPeerRoute(endpointB, endpointA, targets);
+            auto update = machine.UpdatePeerRoutesAfterAuthenticatedCacheChange(
+                retired ? endpointB : std::wstring{}, true, targets);
+            auto retry = machine.Advance(150);
+            Check(!retired && update.empty() && retry.size() == 1 &&
+                retry.front().type == request.type && retry.front().eventId == request.eventId &&
+                retry.front().endpointId == request.endpointId,
+                L"PR #115: A 更新共享旧端点时保留 B 的心跳和原重发缓存键");
+            // The heartbeat scheduler can still mark B unreachable; the
+            // existing event must then decline its fallback.
+            machine.SetTargetReachable(endpointB, false);
+            auto expired = machine.Advance(600);
+            Check(expired.size() == 1 && expired.front().reason == L"peer_unavailable" &&
+                IsRetiredPeerRoute(endpointB, endpointA, { { endpointA, 2, false } }),
+                L"PR #115: B 仍按原在线时钟过期，真正退役的端点可清理缓存");
+        }
+
+        ManualSwitchLifetime lifetime;
+        auto machine = makeMachine();
+        lifetime.Begin(config, profileA, eventA);
+        auto token = lifetime.Token();
+        machine.OnManualSelect(0, endpointA, eventA);
+        machine.OnTargetReady(100, endpointA, eventA, true, true);
+        auto done = lifetime.CompleteSwitch(machine, token, 101, eventA, true);
+        auto committed = lifetime.SendGate().Authorize(eventA, true);
+        lifetime.RetireUnless(machine.Snapshot().activeEventId);
+        lifetime.Begin(config, b.id, eventB);
+        Check(done.size() == 2 && done.front().type == L"committed" && token.IsCanceled() &&
+            lifetime.SendGate().IsValid(committed), L"PR #115: 合法完成仍提交一次，后续事件不撤销已授权终结报文");
+        lifetime.Begin(config, b.id, eventA);
+        auto otherEndpoint = lifetime.SendGate().Authorize(eventA, true);
+        lifetime.Begin(config, profileA, eventB);
+        auto otherEvent = lifetime.SendGate().Authorize(eventB, true);
+        lifetime.ObserveInboundHandover(machine.OnHandoverRequest(102, endpointA, eventA, true, L"manual"), endpointA);
+        auto delayedCommit = lifetime.SendGate().WithValidToken(committed, [] { return 1; });
+        Check(!delayedCommit && lifetime.SendGate().IsValid(otherEndpoint) && lifetime.SendGate().IsValid(otherEvent),
+            L"PR #115: 接管只撤销同端同 ID 尚未准入的终结报文");
+        lifetime.Reset();
+        Check(!lifetime.SendGate().IsValid(otherEndpoint) && !lifetime.SendGate().IsValid(otherEvent),
+            L"PR #115: 全量重载或退出撤销旧发送授权");
+    }
+
+    void TestManualSwitchProfileSelection()
+    {
+        auto config = ConfigWithDisplays(1);
+        auto endpoint = GenerateIdentifier();
+        auto& profileA = config.collaborationProfiles[0];
+        profileA.name = L"配置 A";
+        profileA.peerEndpointId = endpoint;
+        profileA.peerProtocolVersion = 2;
+        profileA.coordinationEnabled = false;
+        profileA.displayInputs[0].peerInput = 31;
+        auto profileAId = profileA.id;
+        auto profileB = profileA;
+        profileB.id = GenerateIdentifier();
+        profileB.name = L"配置 B";
+        profileB.coordinationEnabled = true;
+        profileB.displayInputs[0].peerInput = 41;
+        config.collaborationProfiles.push_back(profileB);
+
+        auto eventB = GenerateIdentifier();
+        ManualSwitchProfileBinding binding;
+        auto boundB = binding.Bind(config, profileB.id, eventB);
+        auto resolvedB = binding.Resolve(config, eventB, endpoint);
+        Check(boundB && resolvedB && resolvedB->id == profileB.id,
+            L"DS-004/W-039: 同endpoint A关闭B开启时必须稳定选择B而非列表第一项");
+        std::swap(config.collaborationProfiles[0], config.collaborationProfiles[1]);
+        resolvedB = binding.Resolve(config, eventB, endpoint);
+        Check(resolvedB && resolvedB->id == profileB.id,
+            L"DS-004/W-039: 配置重排后活动事件仍按稳定profile ID选择B");
+
+        config.FindCollaborationProfile(profileB.id)->coordinationEnabled = false;
+        config.FindCollaborationProfile(profileAId)->coordinationEnabled = true;
+        auto eventA = GenerateIdentifier();
+        auto boundA = binding.Bind(config, profileAId, eventA);
+        auto resolvedA = binding.Resolve(config, eventA, endpoint);
+        Check(boundA && resolvedA && resolvedA->id == profileAId,
+            L"DS-004/W-039: 同endpoint B关闭A开启时必须稳定选择A");
+        config.FindCollaborationProfile(profileB.id)->coordinationEnabled = true;
+        Check(!binding.Bind(config, profileAId, GenerateIdentifier()),
+            L"DS-004/W-039: 同endpoint两个配置同时开启必须冲突拒绝");
+        config.FindCollaborationProfile(profileB.id)->coordinationEnabled = false;
+        Check(!binding.Bind(config, GenerateIdentifier(), GenerateIdentifier()),
+            L"DS-004/W-039: 不存在的手动profile必须拒绝");
+        auto incomplete = config;
+        incomplete.FindCollaborationProfile(profileAId)->displayInputs.clear();
+        Check(!binding.Bind(incomplete, profileAId, GenerateIdentifier()),
+            L"DS-004/W-039: 不完整的手动profile必须拒绝");
+
+        Check(binding.Bind(config, profileAId, eventA),
+            L"DS-004/W-039: 有效profile应建立事件绑定");
+        auto modified = config;
+        modified.FindCollaborationProfile(profileAId)->displayInputs[0].peerInput = 51;
+        auto resolvedModified = binding.Resolve(modified, eventA, endpoint);
+        Check(resolvedModified && resolvedModified->id == profileAId &&
+            modified.PeerInputForDisplay(resolvedModified->id, modified.displays[0].id) == 51,
+            L"DS-004/W-039: 事件中修改仍只使用原profile ID及其当前映射，不串用同endpoint配置");
+        auto closed = config;
+        closed.FindCollaborationProfile(profileAId)->coordinationEnabled = false;
+        Check(!binding.Resolve(closed, eventA, endpoint),
+            L"DS-004/W-039: 事件中关闭所选profile必须拒绝且不能转移到其他配置");
+        auto deleted = config;
+        std::erase_if(deleted.collaborationProfiles, [&](auto const& profile) { return profile.id == profileAId; });
+        Check(!binding.Resolve(deleted, eventA, endpoint),
+            L"DS-004/W-039: 事件中删除所选profile必须拒绝且不能转移到其他配置");
+        auto rebound = config;
+        rebound.FindCollaborationProfile(profileAId)->peerEndpointId = GenerateIdentifier();
+        Check(!binding.Resolve(rebound, eventA, endpoint),
+            L"DS-004/W-039: 事件中重绑所选profile必须拒绝且不能转移到其他配置");
+
+        auto capturedRoute = *config.FindCollaborationProfile(profileAId);
+        auto routeConflict = config;
+        routeConflict.FindCollaborationProfile(profileB.id)->coordinationEnabled = true;
+        auto conflictDecision = binding.DecideRequestSwitch(routeConflict, eventA, endpoint);
+        Check(binding.ShouldCancelBeforePublishing(routeConflict) &&
+            !conflictDecision.switchSelectedProfile &&
+            !binding.Resolve(routeConflict, eventA, endpoint) &&
+            routeConflict.CanContinueProfileSend(capturedRoute, endpoint),
+            L"DS-004/W-039 P2: 另一profile缓存更新造成冲突时必须在发布前取消，终结仅使用未变化的原绑定路由");
+        auto changedCredential = config;
+        changedCredential.FindCollaborationProfile(profileAId)->pairingCode = L"TEST-CODE-0002";
+        Check(!closed.CanContinueProfileSend(capturedRoute, endpoint) &&
+            !deleted.CanContinueProfileSend(capturedRoute, endpoint) &&
+            !rebound.CanContinueProfileSend(capturedRoute, endpoint) &&
+            !changedCredential.CanContinueProfileSend(capturedRoute, endpoint),
+            L"DS-004/W-039 P2: 关闭、删除、重绑或凭据变化后不得发送终结报文");
+
+        ManualSwitchSendGate sendGate;
+        sendGate.Begin(eventA, endpoint);
+        auto handoverBeforeConflict = sendGate.Authorize(eventA, false);
+        int handoverCalls{};
+        auto handoverSentFirst = sendGate.WithValidToken(handoverBeforeConflict, [&]
+            { ++handoverCalls; return 1; });
+        auto cancelAfterHandover = sendGate.Authorize(eventA, true);
+        int cancelCalls{};
+        auto cancelSentSecond = sendGate.WithValidToken(cancelAfterHandover, [&]
+            { ++cancelCalls; return 1; });
+        Check(config.CanContinueProfileSend(capturedRoute, endpoint) &&
+            routeConflict.CanContinueProfileSend(capturedRoute, endpoint) &&
+            handoverSentFirst == 1 && cancelSentSecond == 1 && handoverCalls == 1 &&
+            cancelCalls == 1 && !sendGate.IsValid(handoverBeforeConflict),
+            L"DS-004/W-039 P2: 旧handover先进入发送临界区时完成后才允许冲突终结发送");
+        sendGate.Finish(cancelAfterHandover);
+
+        sendGate.Begin(eventA, endpoint);
+        auto delayedHandover = sendGate.Authorize(eventA, false);
+        auto cancelBeforeDnsCompletes = sendGate.Authorize(eventA, true);
+        auto duplicateTerminal = sendGate.Authorize(eventA, true);
+        int delayedHandoverCalls{};
+        auto cancelSentFirst = sendGate.WithValidToken(cancelBeforeDnsCompletes, [] { return 1; });
+        auto delayedHandoverSent = sendGate.WithValidToken(delayedHandover, [&]
+            { ++delayedHandoverCalls; return 1; });
+        Check(routeConflict.CanContinueProfileSend(capturedRoute, endpoint) &&
+            !sendGate.IsValid(delayedHandover) && cancelSentFirst == 1 &&
+            !delayedHandoverSent && delayedHandoverCalls == 0 &&
+            !duplicateTerminal,
+            L"DS-004/W-039 P2: 冲突先授权终结时发送临界区必须拒绝旧handover且终结最多一次");
+        sendGate.Finish(cancelBeforeDnsCompletes);
+        Check(!sendGate.IsValid(cancelBeforeDnsCompletes),
+            L"DS-004/W-039 P2: 终结发送完成后必须撤销一次性授权");
+
+        auto runSwitch = [&](bool readyConfirmation)
+        {
+            ManualSwitchProfileBinding selected;
+            auto eventId = GenerateIdentifier();
+            Check(selected.Bind(config, profileAId, eventId),
+                L"DS-004/W-039: 状态机模拟必须绑定手动选择profile");
+            V2StateMachine machine({ config.localEndpointId, true, V2CoordinatorState::Idle,
+                {}, {}, { { endpoint, 2, true } } });
+            machine.OnManualSelect(0, endpoint, eventId);
+            std::vector<V2Action> switchActions;
+            if (readyConfirmation)
+            {
+                switchActions = machine.OnTargetReady(100, endpoint, eventId, true, true);
+            }
+            else
+            {
+                machine.Advance(150); machine.Advance(300); machine.Advance(450);
+                switchActions = machine.Advance(600);
+            }
+            auto request = std::find_if(switchActions.begin(), switchActions.end(), [](auto const& action)
+                { return action.kind == V2Action::Kind::RequestSwitch; });
+            auto decision = request == switchActions.end() ? ManualSwitchRequestDecision{} :
+                selected.DecideRequestSwitch(config, request->eventId, request->endpointId);
+            auto selectedProfile = decision.switchSelectedProfile ?
+                config.FindCollaborationProfile(decision.profileId) : nullptr;
+            auto ddcCalls = selectedProfile ? 1 : 0;
+            auto completion = request == switchActions.end() ? std::vector<V2Action>{} :
+                machine.OnSwitchCompleted(700, request->eventId, true);
+            auto committed = std::count_if(completion.begin(), completion.end(), [](auto const& action)
+                { return action.kind == V2Action::Kind::SendMessage && action.type == L"committed"; });
+            auto duplicateReady = machine.OnTargetReady(800, endpoint, eventId, true, true);
+            auto duplicateCompletion = machine.OnSwitchCompleted(800, eventId, true);
+            Check(ddcCalls == 1 && selectedProfile->id == profileAId && committed == 1 &&
+                duplicateReady.size() == 1 && duplicateReady[0].kind == V2Action::Kind::IgnoreMessage &&
+                duplicateCompletion.empty(),
+                readyConfirmation
+                    ? L"DS-004/W-039: target_ready只对手选profile执行一次DDC并只提交一次"
+                    : L"DS-004/W-039: 600ms降级只对手选profile执行一次DDC并只提交一次");
+        };
+        runSwitch(true);
+        runSwitch(false);
+
+        auto failedEvent = GenerateIdentifier();
+        Check(binding.Bind(config, profileAId, failedEvent),
+            L"DS-004/W-039: 失败清理模拟必须先绑定有效profile");
+        V2StateMachine failedMachine({ config.localEndpointId, true, V2CoordinatorState::Idle,
+            {}, {}, { { endpoint, 2, true } } });
+        failedMachine.OnManualSelect(0, endpoint, failedEvent);
+        auto failedRequest = failedMachine.OnTargetReady(100, endpoint, failedEvent, true, true);
+        auto failedDecision = binding.DecideRequestSwitch(closed, failedEvent, endpoint);
+        auto failedCompletion = failedMachine.OnSwitchCompleted(101, failedEvent, false);
+        auto failedSnapshot = failedMachine.Snapshot();
+        Check(failedRequest.size() == 1 && !failedDecision.switchSelectedProfile &&
+            std::count_if(failedCompletion.begin(), failedCompletion.end(), [](auto const& action)
+                { return action.kind == V2Action::Kind::SendMessage && action.type == L"committed"; }) == 1 &&
+            failedSnapshot.state == V2CoordinatorState::Completed && failedSnapshot.activeEventId.empty(),
+            L"DS-004/W-039: profile失效后零DDC并清理switching，失败完成也不得重复提交");
     }
 
     void TestOfflineCollaborationEnablement(std::filesystem::path const& root)
@@ -3963,6 +4464,8 @@ int wmain()
         TestMonochromeTrayIconContracts();
         TestDetailedDiagnosticRecording(root);
         TestProfileManagementAndReorder(root);
+        TestManualSwitchProfileSelection();
+        TestManualSwitchRevocation();
         TestOfflineCollaborationEnablement(root);
         TestIndependentSettingsSave(root);
         TestConnectionAndSaveRecovery(root);

@@ -1,5 +1,32 @@
 # Windows 交接记录
 
+## PR #115 手动交接取消与入站接管（W-003、DS-007、DS-004、W-039）
+
+- 在 `2c739ce` 上继续修复。原有异步输入源线程自建取消源，状态机撤销不能传到硬件写入。现在同一手动事件共用可撤销令牌，覆盖拓扑枚举、原生锁后检查、每次写入准入、失败重试、后续显示器和 UI 完成回调。已通过最后一次准入检查的驱动调用不回滚。
+- 入站请求接管时撤销旧绑定和常规发送，仅撤销同端点同事件 ID 尚未准入的冲突终结报文，保留其他合法终结发送。检测开始时清空先前的普通探测，防止迟到响应回写路由。区分等待对端确认和等待本机唤醒，避免相同端点和事件 ID 下的迟到确认干扰新事件。配置检测主动结束旧事件，设置发布前撤销旧任务。仍被启用目标使用的端点保留心跳和重发缓存。手动发送错误在 UI 处理前复核。
+- 检测前已开始认证的手动请求在 UI 消费时复核代次。路由冲突时先撤销失效的入站确认，再发布新路由。旧唤醒完成不能替新事件回复，旧工作线程也不能覆盖新诊断表。
+- 验证使用模拟时钟、设备和网络。Linux 临时适配测试以替身代替 Win32、配置完整性检查和本地化依赖，覆盖并发撤销与事件接管；公共协议和 USB 合同均通过。原生自动测试、x64 Release、分发和安装器结果以本次推送对应的 Windows Actions 为准。未执行真实 USB、网络交接、唤醒或 DDC 操作。
+
+## W-003 / DS-007 P1 手动交接截止漂移复核（2026-12-20）
+
+- 分支 `codex/windows-handoff-deadline`，基线 `d082f83`。范围仅为 Windows 正式 V2 纯状态机、原生模拟测试和本平台记录；未修改 `Controller`、共享协议/contracts、schema、版本、旧 C# 或另一平台。
+- 存在性与触发链：`StartDirected` 原先只设置首个 `now+150`；每次迟到 `Advance` 又从实际执行时刻设置下一个 `now+150`，因此 250 ms 首次调度会把后续重试和兜底漂移到 400/550/700 ms，首次调度已到 600 ms 还会先补发请求。兜底也未复核当前目标可达性，且迟到 `target_ready` 可在状态机定时推进前直接请求切换。
+- 修复理由：事件开始时一次固定 150/300/450/600 ms 基准；延迟推进每次最多发送一个重试并跳过已错过槽位，600 ms 到达后优先兜底且不集中补发。兜底再次验证当前事件、明确目标、v2 配置和在线状态；事件超过 10 秒后清理，迟到 ready 同样先做过期检查。每个事件进入 `Switching` 后，后续推进/ready 均不能产生第二次 DDC；`OnSwitchCompleted` 仍只发送一次逻辑 `committed`。
+- 生产路径复核：`Controller::AdvanceStateMachine` 每 25 ms 入队，先以 `now-lastSeen > 6000` 失效在线状态，再调用状态机；认证 `status_response` 和正常非探测消息会刷新 `v2PeerLastSeenMs_`。所有 `status_probe` 均由 `ShouldRouteUnboundStatusProbe` 转入独立回复路径，`HandleValidatedDatagram` 中对应分支不可达，因此按协调结论不修改 Controller。
+- 模拟覆盖：0/149/150/151/300/450/599/600/601、首次推进 600/601/625、250 ms 与不规则 410/575、同刻多次推进、`includeExactDue=false` 的 600/601、离线、12000 ms 长暂停/过期及迟到 ready、ready 与兜底两种顺序、完成后迟到确认、配置/目标变化取消、新事件替代、一次 DDC/committed，以及现有公共 v2 状态机向量。
+- 规范边界：`PROTOCOL.md` 明确网络消息 10 秒有效期（恰好 10 秒有效），但没有单独定义本地手动事件在调度长暂停后的寿命。本实现保守复用该 10 秒闭区间：恰好 10000 ms 仍有效，超过后不允许迟到 DDC；未改单端公共语义或共享文件，后续如需不同事件寿命应先走双端协议提案。
+- 验证：修改前的生产状态机临时跨平台回归实际失败（250 ms 漂移导致 600 ms 不兜底、首次 601 ms 补发、离线安全条件未形成固定兜底）；修改后同一生产源转换构建通过固定/漂移/离线/过期/边界/一次提交检查，并通过 ASan/UBSan。主控在 Linux 临时目录补齐依赖后，公共协议及 USB 合同验证均通过。Windows 原生结果见下方集成记录。
+- 未执行真实网络、USB、DDC、输入源、唤醒或系统修改。仍需 Windows CI/Windows 开发环境运行完整原生测试和 `Windows/build-windows.ps1` x64 Release。
+
+## DS-004 / W-039 P2 手动 profile 稳定选择复核
+
+- 分支 `codex/windows-profile-selection`，基线 `d082f83`。根因触发链为：托盘传入稳定 profile ID，`ManualSwitch` 却只把 endpoint 交给 v2 状态机；`target_ready` 或 600 ms 降级产生 `RequestSwitch` 后，`ApplyV2Actions` 再按 endpoint 从配置列表取第一项。同 endpoint 的 A 关闭、B 开启且 A 排在前面时，因此错误选中 A，并由 `SwitchToProfile` 的有效性检查拒绝，未执行用户明确选择的 B。
+- 修复限定在 Windows `Controller` / `AppConfig` 与模拟测试：新增 event→稳定 profile ID→endpoint 绑定，建立绑定时复用 `CanCoordinateWithProfile` 的完整性、启用、v2、自身 endpoint 和唯一性判断；发送与切换都按绑定重新解析当前同一 profile。配置重排不影响选择，映射修改仍属于原 profile；关闭、删除、重绑、不完整或双开启冲突不会转移到其他配置。
+- `RequestSwitch` 解析失败时以失败完成状态机并清理 switching；配置重新应用、事件完成或取消时清除绑定。审核补充发现另一 profile 的轻量路由缓存更新可能造成新 endpoint 冲突，因此候选配置发布前先用仍有效的原绑定尝试一次 `cancelled(configuration_changed)`，随后取消本机事件；UDP 不保证送达。若原 profile 已关闭、删除、重绑或配对凭据变化，最终发送安全门拒绝报文，不绕到其他 profile。
+- 后续复审补齐异步顺序：`ManualSwitchSendGate` 为每个手动事件发放线程安全代次令牌，`committed`/`cancelled` 的一次性终结授权会立即使全部旧 handover 令牌失效；发送线程在 DNS 后先通过 `stillValid` 复核配置代次、捕获的原 profile 路由和令牌，再由 `UdpPeer::SendRaw` 的可选 guarded-send 在同一令牌互斥临界区内二次复核并执行实际 `sendto`，消除复核与发送间插入取消的窗口。DNS、签名、配置读取和错误报告不持锁；终结完成即撤销授权，取消、替代和配置重载使旧请求失效。
+- `ManualSwitchProfileBinding` 与发送 gate 的纯逻辑生产决策同时供 Controller 与测试使用，不再只断言状态机 action。模拟回归覆盖同 endpoint A 关 B 开选 B 及反向、重排、两开启冲突、不存在、不完整、事件中修改/关闭/删除/重绑、`target_ready`、600 ms 降级、映射隔离、旧 handover 在冲突前已完成及 DNS 后才完成两种顺序、一次性终结、失败清理以及无重复 DDC/`committed`。测试仅使用模拟配置、时间与状态机；未执行真实网络、USB、DDC、输入源、唤醒或系统修改。
+- 集成验证：独立审核及三轮复审确认 `43c0b67` 的路由失效取消、发送临界区和模拟测试问题已闭环。首次 CI 发现测试引用不可见的 `EqualId`，`54cbd21` 改为精确比较复制的 ID；此单行测试修正未追加独立复审。[PR #115 Windows CI](https://github.com/maizihk/SFlip/actions/runs/50582036804) 在 `23ed9d3` 上通过两次 570 项原生检查、x64 Release、分发包及安装器验证。未执行真实双机切换；已发出的 UDP 报文仍可能丢失或乱序。
+
 ## W-051 双端统一发布 2.4.1（2026-09-17）
 
 - 用户授权正式发布；基线 `main@d491be4`，协调分支 `codex/windows-release-2-4-1`。本次 Windows 版本更新为 2.4.1.25，macOS 同步为 2.4.1（build 25）。
