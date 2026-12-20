@@ -30,6 +30,12 @@ namespace DisplaySwitcher::Native
 
     struct AppConfig;
 
+    struct ManualSwitchRequestDecision
+    {
+        bool switchSelectedProfile{};
+        std::wstring profileId;
+    };
+
     class ManualSwitchProfileBinding final
     {
     public:
@@ -37,7 +43,12 @@ namespace DisplaySwitcher::Native
             std::wstring const& eventId);
         CollaborationProfile const* Resolve(AppConfig const& config,
             std::wstring const& eventId, std::wstring const& endpointId) const;
+        ManualSwitchRequestDecision DecideRequestSwitch(AppConfig const& config,
+            std::wstring const& eventId, std::wstring const& endpointId) const;
+        bool ShouldCancelBeforePublishing(AppConfig const& candidate) const;
         bool MatchesEvent(std::wstring const& eventId) const noexcept;
+        std::wstring const& EventId() const noexcept { return eventId_; }
+        std::wstring const& EndpointId() const noexcept { return endpointId_; }
         void Clear() noexcept;
 
     private:
@@ -68,6 +79,8 @@ namespace DisplaySwitcher::Native
         std::vector<CollaborationProfile> ReadonlyEnabledProfiles() const;
         std::vector<CollaborationProfile> EnabledCompleteProfiles() const;
         bool CanCoordinateWithProfile(std::wstring const& profileId) const;
+        bool CanContinueProfileSend(CollaborationProfile const& captured,
+            std::wstring const& endpointId) const;
         PeerRouteCacheUpdate UpdateAuthenticatedPeerRoute(std::wstring const& profileId,
             std::wstring const& endpointId);
         std::vector<CollaborationProfile> UnboundBootstrapProfiles() const;

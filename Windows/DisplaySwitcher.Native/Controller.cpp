@@ -457,9 +457,9 @@ namespace DisplaySwitcher::Native
                     ApplyV2Actions(v2StateMachine_->OnSwitchCompleted(NowMilliseconds(), action.eventId, false));
                     break;
                 }
-                auto config = Config();
-                auto profile = manualSwitchProfile_.Resolve(config, action.eventId, action.endpointId);
-                if (profile) SwitchToProfile(profile->id, action.eventId);
+                auto decision = manualSwitchProfile_.DecideRequestSwitch(
+                    Config(), action.eventId, action.endpointId);
+                if (decision.switchSelectedProfile) SwitchToProfile(decision.profileId, action.eventId);
                 else ApplyV2Actions(v2StateMachine_->OnSwitchCompleted(NowMilliseconds(), action.eventId, false));
                 break;
             }
@@ -920,10 +920,7 @@ namespace DisplaySwitcher::Native
             catch (...) { return; }
             if (self->disposed_ || self->configurationGeneration_.load() != configurationGeneration) return;
             auto currentConfig = self->Config();
-            auto currentProfile = currentConfig.FindCollaborationProfile(profile.id);
-            if (!currentProfile || !currentProfile->coordinationEnabled ||
-                !EqualId(currentProfile->peerEndpointId, action.endpointId) ||
-                !SamePairingCode(currentProfile->pairingCode, profile.pairingCode)) return;
+            if (!currentConfig.CanContinueProfileSend(profile, action.endpointId)) return;
             self->peer_->SendRaw(SerializeV2Message(message), profile.peerHost, profile.peerPort,
                 action.type != L"status_probe" && action.type != L"status_response");
         }).detach();
@@ -947,6 +944,12 @@ namespace DisplaySwitcher::Native
             EnterSafeStateAfterSaveFailure();
             SetPeerConnectionStatus(UiMessage(L"连接信息保存失败"), false);
             return false;
+        }
+        if (v2StateMachine_ && manualSwitchProfile_.ShouldCancelBeforePublishing(config))
+        {
+            SendV2({ V2Action::Kind::SendMessage, L"cancelled", manualSwitchProfile_.EventId(),
+                manualSwitchProfile_.EndpointId(), L"configuration_changed" });
+            ApplyV2Actions(v2StateMachine_->OnConfigurationChanged(NowMilliseconds()));
         }
         {
             std::scoped_lock lock(configMutex_);

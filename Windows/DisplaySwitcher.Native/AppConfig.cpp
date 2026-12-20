@@ -586,6 +586,18 @@ namespace DisplaySwitcher::Native
         return profile && EqualInsensitive(profile->peerEndpointId, endpointId_) ? profile : nullptr;
     }
 
+    ManualSwitchRequestDecision ManualSwitchProfileBinding::DecideRequestSwitch(
+        AppConfig const& config, std::wstring const& eventId, std::wstring const& endpointId) const
+    {
+        auto profile = Resolve(config, eventId, endpointId);
+        return profile ? ManualSwitchRequestDecision{ true, profile->id } : ManualSwitchRequestDecision{};
+    }
+
+    bool ManualSwitchProfileBinding::ShouldCancelBeforePublishing(AppConfig const& candidate) const
+    {
+        return !eventId_.empty() && !Resolve(candidate, eventId_, endpointId_);
+    }
+
     bool ManualSwitchProfileBinding::MatchesEvent(std::wstring const& eventId) const noexcept
     {
         return !eventId_.empty() && EqualInsensitive(eventId_, eventId);
@@ -654,6 +666,18 @@ namespace DisplaySwitcher::Native
                 return candidate.coordinationEnabled &&
                     EqualInsensitive(candidate.peerEndpointId, profile->peerEndpointId);
             }) == 1;
+    }
+
+    bool AppConfig::CanContinueProfileSend(CollaborationProfile const& captured,
+        std::wstring const& endpointId) const
+    {
+        // Initial routing already enforced endpoint uniqueness. This final async
+        // gate only permits the exact captured profile while its route is unchanged.
+        auto current = FindCollaborationProfile(captured.id);
+        if (!current || !current->coordinationEnabled || current->peerProtocolVersion != 2 ||
+            !EqualInsensitive(current->peerEndpointId, endpointId)) return false;
+        try { return NormalizeNfc(current->pairingCode) == NormalizeNfc(captured.pairingCode); }
+        catch (...) { return false; }
     }
 
     PeerRouteCacheUpdate AppConfig::UpdateAuthenticatedPeerRoute(
