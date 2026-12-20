@@ -456,7 +456,7 @@
 - [x] 设置页移除首次及变化身份确认流程，只显示未开启、正在自动连接或已开启状态。
 - [x] P2 独立复核修复同 endpoint 多配置的手动选择：托盘选中的稳定 profile ID 与 event 绑定，发送、`target_ready` 和 600 ms 降级均只解析该 profile；关闭、删除、重绑、失效或冲突时安全拒绝并清理 switching，不再按配置列表第一项切换。
 - [x] 轻量路由缓存发布若会使活动手动 profile 失效，会先按仍有效的原绑定尝试发送一次 `cancelled(configuration_changed)` 并取消本机事件；不保证 UDP 送达，且关闭、删除、重绑或配对凭据变化后不发送，不改投到其他 profile。
-- [x] 手动事件发送使用线程安全代次令牌；终结授权立即失效全部旧 `handover_request`，`UdpPeer::SendRaw` 在 DNS 完成、实际发送前通过 `stillValid` 复核令牌、配置代次及原 profile 路由，完成后撤销一次性终结授权，不读取未同步 UI 状态。
+- [x] 手动事件发送使用线程安全代次令牌；终结授权立即失效全部旧 `handover_request`。`UdpPeer::SendRaw` 在 DNS 后先复核配置与令牌，再通过可选 guarded-send 在同一令牌互斥临界区内复核并执行实际 `sendto`；DNS、签名、配置读取和错误报告均不持有该锁，完成后撤销一次性终结授权，不读取未同步 UI 状态。
 - [x] 模拟回归覆盖 A 关 B 开及反向、重排、双开启冲突、不存在/不完整、事件中修改/关闭/删除/重绑、`target_ready`、600 ms 降级、不同映射隔离、路由冲突发布前取消、旧 handover 先/后完成两种顺序、终结发送安全门及单次 DDC/`committed`。
 - [ ] 本机 Linux 无 PowerShell/MSBuild，Windows 原生回归、x64 Release、安装器检查和双端状态连接/切换实机验证待完成；实机不得擅自执行切屏、USB 交接、DDC 或唤醒。
 

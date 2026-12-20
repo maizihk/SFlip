@@ -956,8 +956,20 @@ namespace DisplaySwitcher::Native
                     !currentConfig.CanContinueProfileSend(profile, endpointId)) return false;
                 return !manualToken || current->manualSwitchSendGate_.IsValid(*manualToken);
             };
+            UdpPeer::GuardedSend guardedSend;
+            if (manualToken)
+            {
+                guardedSend = [weak, token = *manualToken](UdpPeer::SendOperation const& operation)
+                    -> std::optional<int>
+                {
+                    auto current = weak.lock();
+                    return current ? current->manualSwitchSendGate_.WithValidToken(token, operation) :
+                        std::nullopt;
+                };
+            }
             self->peer_->SendRaw(SerializeV2Message(message), profile.peerHost, profile.peerPort,
-                action.type != L"status_probe" && action.type != L"status_response", stillValid);
+                action.type != L"status_probe" && action.type != L"status_response",
+                stillValid, guardedSend);
             if (manualToken) self->manualSwitchSendGate_.Finish(*manualToken);
         }).detach();
     }
