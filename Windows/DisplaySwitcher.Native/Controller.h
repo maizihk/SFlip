@@ -95,6 +95,7 @@ namespace DisplaySwitcher::Native
         UsbObservationGenerationGate usbObservationGeneration_;
         std::unique_ptr<V2StateMachine> v2StateMachine_;
         ManualSwitchProfileBinding manualSwitchProfile_;
+        ManualSwitchSendGate manualSwitchSendGate_;
         V2ReplayCache v2ReplayCache_;
         V2AuthenticationKeyCache v2KeyCache_;
         std::mutex v2OutgoingMutex_;
